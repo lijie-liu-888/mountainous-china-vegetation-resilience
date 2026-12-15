@@ -1,1 +1,104 @@
 
+/***** ===== 0) 必改：你的资产与导出文件夹 ===== *****/
+var AOI_MASK_ASSET = 'users/你的ID/China_Mountains_mask_albers';
+var OUT_FOLDER     = 'TC_10km_MAT_full';
+
+/***** ===== 1) 读取掩膜并固定 10 km Albers 投影 ===== *****/
+var aoiMask = ee.Image(AOI_MASK_ASSET);
+var REGION  = aoiMask.geometry();
+var PROJ10K = aoiMask.projection().atScale(10000);
+
+// TerraClimate monthly temperature
+// tmmx: 月最高气温
+// tmmn: 月最低气温
+var tcTemp = ee.ImageCollection('IDAHO_EPSCOR/TERRACLIMATE')
+  .select(['tmmx', 'tmmn']);
+
+/***** ===== 2) 生成月份序列：2000-02 ~ 2023-12 ===== *****/
+function monthSeq(startY, startM, endY, endM) {
+  var y = startY, m = startM, arr = [];
+
+  while (y < endY || (y === endY && m <= endM)) {
+    var mm = ('0' + m).slice(-2);
+    arr.push(y + '-' + mm);
+
+    m++;
+    if (m > 12) {
+      m = 1;
+      y++;
+    }
+  }
+  return arr;
+}
+
+var MONTHS = monthSeq(2000, 2, 2023, 12);
+
+/***** ===== 3) 单月导出函数 ===== *****/
+function exportTempOneMonth(ym) {
+
+  var start = ee.Date(ym + '-01');
+
+  var imRaw = ee.Image(
+    tcTemp.filterDate(
+      start,
+      start.advance(1, 'month')
+    ).first()
+  );
+
+  // 原始温度波段转换为摄氏度
+  var tmax = imRaw.select('tmmx').multiply(0.1);
+  var tmin = imRaw.select('tmmn').multiply(0.1);
+
+  // 计算月平均气温
+  var im = tmax
+    .add(tmin)
+    .divide(2)
+    .clip(REGION)
+    .updateMask(aoiMask.gt(0))
+    .reproject({crs: PROJ10K})
+    .rename('mat');  // 月平均气温，单位 °C
+
+  Export.image.toDrive({
+    image: im.toFloat(),
+    description: 'TC_MAT_' + ym.replace('-', '_'),
+    folder: OUT_FOLDER,
+    fileNamePrefix: 'TC_MAT_' + ym,
+    region: REGION,
+    scale: 10000,
+    maxPixels: 1e13
+  });
+}
+
+/***** ===== 4) 批量创建导出任务 ===== *****/
+MONTHS.forEach(exportTempOneMonth);
+
+/***** ===== 5) 预览一月检查（可选） =====*****/
+var previewMonth = '2010-08';
+
+var previewRaw = ee.Image(
+  tcTemp.filterDate(
+    previewMonth + '-01',
+    ee.Date(previewMonth + '-01').advance(1, 'month')
+  ).first()
+);
+
+var preview = previewRaw.select('tmmx')
+  .add(previewRaw.select('tmmn'))
+  .multiply(0.1)
+  .divide(2)
+  .clip(REGION)
+  .updateMask(aoiMask.gt(0))
+  .reproject({crs: PROJ10K});
+
+Map.centerObject(REGION, 5);
+
+Map.addLayer(
+  preview,
+  {
+    min: -20,
+    max: 30,
+    palette: ['#313695', '#74add1', '#ffffbf', '#f46d43', '#a50026']
+  },
+  'Monthly mean temperature ' + previewMonth + ' (°C)'
+);
+
