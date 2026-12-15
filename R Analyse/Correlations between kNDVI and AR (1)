@@ -1,0 +1,472 @@
+
+# ============================================================
+# 中国山区植被绿化与恢复力的时间相关性分析
+# Fig. 5 Pearson correlation
+#
+# 新断点：2009年7月
+# 全时段：2000.02—2023.12
+# 第一阶段：2000.02—2009.07
+# 第二阶段：2009.08—2023.12
+#
+# 数据：60个月滑动窗口平均kNDVI + AR(1)
+# 方法：逐像元Pearson相关分析
+# 显著性：P < 0.05
+# ============================================================
+
+library(terra)
+
+rm(list = ls())
+gc()
+
+# ============================================================
+# 1. 输入路径
+# ============================================================
+
+dir_k <- "H:/photo data/滑动窗口/kndvi/mean"
+
+dir_a <- "H:/photo data/STL.AR(1)时间序列/AR1_win60_t19"
+
+# 输出路径
+dir_out <- "H:/photo data/图5.kNDVI与AR1相关性/200907新断点"
+
+dir.create(
+  dir_out,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+terraOptions(progress = 1)
+
+# ============================================================
+# 2. 获取文件并按照年月排序
+# ============================================================
+
+files_k <- list.files(
+  dir_k,
+  pattern = "\\.tif$",
+  full.names = TRUE,
+  ignore.case = TRUE
+)
+
+files_a <- list.files(
+  dir_a,
+  pattern = "\\.tif$",
+  full.names = TRUE,
+  ignore.case = TRUE
+)
+
+# 提取年月
+get_ym <- function(f) {
+  
+  m <- regexpr(
+    "[0-9]{6}",
+    basename(f)
+  )
+  
+  if (m[1] < 0) {
+    stop(paste("无法识别年月：", f))
+  }
+  
+  substr(
+    basename(f),
+    m[1],
+    m[1] + 5
+  )
+}
+
+ym_k0 <- vapply(files_k, get_ym, character(1))
+ym_a0 <- vapply(files_a, get_ym, character(1))
+
+# 分别排序
+ord_k <- order(ym_k0)
+ord_a <- order(ym_a0)
+
+files_k <- files_k[ord_k]
+files_a <- files_a[ord_a]
+
+ym_k <- unname(ym_k0[ord_k])
+ym_a <- unname(ym_a0[ord_a])
+
+# ============================================================
+# 3. 数据完整性检查
+# ============================================================
+
+if (anyDuplicated(ym_k) || anyDuplicated(ym_a)) {
+  stop("存在重复月份！")
+}
+
+if (!identical(ym_k, ym_a)) {
+  stop("kNDVI与AR1月份不一致！")
+}
+
+expected_ym <- format(
+  seq(
+    as.Date("2005-01-01"),
+    as.Date("2023-12-01"),
+    by = "month"
+  ),
+  "%Y%m"
+)
+
+if (!identical(ym_k, expected_ym)) {
+  stop("月份数量或时间范围不符合预期！")
+}
+
+cat("\n数据检查通过！\n")
+
+cat("kNDVI期数：", length(files_k), "\n")
+cat("AR1期数：", length(files_a), "\n")
+cat("起始月份：", min(ym_k), "\n")
+cat("结束月份：", max(ym_k), "\n")
+
+# ============================================================
+# 4. 读取栅格
+# ============================================================
+
+r_k <- rast(files_k)
+r_a <- rast(files_a)
+
+if (!compareGeom(
+  r_k[[1]],
+  r_a[[1]],
+  stopOnError = FALSE
+)) {
+  stop("kNDVI与AR1空间范围或分辨率不一致！")
+}
+
+if (nlyr(r_k) != 228 || nlyr(r_a) != 228) {
+  stop("输入数据不是预期的228期！")
+}
+
+# ============================================================
+# 5. 新断点划分
+# ============================================================
+
+idx_full <- seq_len(228)
+
+idx_1 <- which(
+  ym_k <= "200907"
+)
+
+idx_2 <- which(
+  ym_k >= "200908"
+)
+
+cat("\n========== 时段划分 ==========\n")
+
+cat("全时段：", length(idx_full), "\n")
+cat("第一阶段：", length(idx_1), "\n")
+cat("第二阶段：", length(idx_2), "\n")
+
+if (
+  length(idx_full) != 228 ||
+  length(idx_1) != 55 ||
+  length(idx_2) != 173
+) {
+  stop("时间划分期数不符合预期！")
+}
+
+# ============================================================
+# 6. 逐像元Pearson相关分析函数
+# ============================================================
+
+calc_pearson <- function(k_stack, a_stack, prefix) {
+  
+  cat("\n====================================\n")
+  cat("开始计算：", prefix, "\n")
+  cat("====================================\n")
+  
+  n <- nlyr(k_stack)
+  
+  # 将两个时间序列合并
+  input_stack <- c(
+    k_stack,
+    a_stack
+  )
+  
+  # 每个像元分别计算
+  result <- app(
+    input_stack,
+    
+    fun = function(v) {
+      
+      x <- v[seq_len(n)]
+      
+      y <- v[n + seq_len(n)]
+      
+      # 两个指标同时有效的月份
+      ok <- is.finite(x) & is.finite(y)
+      
+      nn <- sum(ok)
+      
+      # 有效月份不足3期
+      if (nn < 3) {
+        return(
+          c(NA_real_, NA_real_, nn)
+        )
+      }
+      
+      x <- x[ok]
+      y <- y[ok]
+      
+      # 排除常数序列
+      if (
+        sd(x) == 0 ||
+        sd(y) == 0
+      ) {
+        return(
+          c(NA_real_, NA_real_, nn)
+        )
+      }
+      
+      # Pearson相关检验
+      ct <- tryCatch(
+        
+        cor.test(
+          x,
+          y,
+          method = "pearson",
+          alternative = "two.sided"
+        ),
+        
+        error = function(e) NULL
+      )
+      
+      if (is.null(ct)) {
+        
+        return(
+          c(NA_real_, NA_real_, nn)
+        )
+        
+      }
+      
+      c(
+        as.numeric(ct$estimate),
+        as.numeric(ct$p.value),
+        nn
+      )
+    },
+    
+    cores = 1
+  )
+  
+  names(result) <- c(
+    "Pearson_r",
+    "P_value",
+    "N_months"
+  )
+  
+  # ========================================================
+  # 7. 保存连续相关系数、P值及有效月份数
+  # ========================================================
+  
+  writeRaster(
+    result[[1]],
+    file.path(
+      dir_out,
+      paste0(prefix, "_Pearson_r.tif")
+    ),
+    overwrite = TRUE,
+    datatype = "FLT4S",
+    NAflag = -9999,
+    gdal = c("COMPRESS=LZW")
+  )
+  
+  writeRaster(
+    result[[2]],
+    file.path(
+      dir_out,
+      paste0(prefix, "_P_value.tif")
+    ),
+    overwrite = TRUE,
+    datatype = "FLT4S",
+    NAflag = -9999,
+    gdal = c("COMPRESS=LZW")
+  )
+  
+  writeRaster(
+    result[[3]],
+    file.path(
+      dir_out,
+      paste0(prefix, "_N_months.tif")
+    ),
+    overwrite = TRUE,
+    datatype = "INT2S",
+    NAflag = -9999,
+    gdal = c("COMPRESS=LZW")
+  )
+  
+  # ========================================================
+  # 8. 相关性分类
+  #
+  #  1：显著正相关
+  # -1：显著负相关
+  #  0：不显著
+  # ========================================================
+  
+  r <- result[[1]]
+  p <- result[[2]]
+  
+  cls <- ifel(
+    is.na(r) | is.na(p),
+    NA,
+    ifel(
+      p < 0.05 & r > 0,
+      1,
+      ifel(
+        p < 0.05 & r < 0,
+        -1,
+        0
+      )
+    )
+  )
+  
+  names(cls) <- "Correlation_class"
+  
+  writeRaster(
+    cls,
+    file.path(
+      dir_out,
+      paste0(prefix, "_Correlation_class.tif")
+    ),
+    overwrite = TRUE,
+    datatype = "FLT4S",
+    NAflag = -9999,
+    gdal = c("COMPRESS=LZW")
+  )
+  
+  # ========================================================
+  # 9. 统计三类相关性比例
+  # ========================================================
+  
+  get_sum <- function(x) {
+    
+    as.numeric(
+      global(
+        x,
+        "sum",
+        na.rm = TRUE
+      )[1, 1]
+    )
+  }
+  
+  n_positive <- get_sum(cls == 1)
+  
+  n_negative <- get_sum(cls == -1)
+  
+  n_nonsig <- get_sum(cls == 0)
+  
+  n_total <- n_positive +
+    n_negative +
+    n_nonsig
+  
+  if (n_total == 0) {
+    stop(paste(prefix, "没有有效相关结果！"))
+  }
+  
+  summary <- data.frame(
+    
+    Period = prefix,
+    
+    Valid_pixels = n_total,
+    
+    Significant_positive = n_positive,
+    
+    Significant_negative = n_negative,
+    
+    Nonsignificant = n_nonsig,
+    
+    Positive_percent =
+      n_positive / n_total * 100,
+    
+    Negative_percent =
+      n_negative / n_total * 100,
+    
+    Nonsignificant_percent =
+      n_nonsig / n_total * 100
+  )
+  
+  cat("\n计算完成：", prefix, "\n")
+  
+  print(summary)
+  
+  return(summary)
+}
+
+# ============================================================
+# 10. 分别计算三个时期
+# ============================================================
+
+# a. 全时段
+res_full <- calc_pearson(
+  r_k[[idx_full]],
+  r_a[[idx_full]],
+  "a_full_2000_2023"
+)
+
+# b. 第一阶段
+res_1 <- calc_pearson(
+  r_k[[idx_1]],
+  r_a[[idx_1]],
+  "b_stage1_2000_200907"
+)
+
+# c. 第二阶段
+res_2 <- calc_pearson(
+  r_k[[idx_2]],
+  r_a[[idx_2]],
+  "c_stage2_200908_2023"
+)
+
+# ============================================================
+# 11. 汇总三个时期的比例
+# ============================================================
+
+final_result <- rbind(
+  res_full,
+  res_1,
+  res_2
+)
+
+write.csv(
+  final_result,
+  file.path(
+    dir_out,
+    "Fig5_Pearson_correlation_statistics.csv"
+  ),
+  row.names = FALSE,
+  fileEncoding = "UTF-8"
+)
+
+# ============================================================
+# 12. 最终检查
+# ============================================================
+
+cat("\n====================================\n")
+
+cat("Fig. 5 Pearson相关分析全部完成！\n")
+
+cat("断点：2009年7月\n")
+
+cat("第一阶段：2000.02—2009.07\n")
+
+cat("第二阶段：2009.08—2023.12\n")
+
+cat("\n统计结果：\n")
+
+print(final_result)
+
+cat("\n输出目录：\n")
+
+cat(dir_out, "\n")
+
+cat("\n输出文件：\n")
+
+print(
+  list.files(
+    dir_out,
+    full.names = FALSE
+  )
+)
+
+cat("\n全部完成！\n")
