@@ -1,714 +1,287 @@
-
 # ============================================================
-# Fig. S3 new breakpoint reconstruction
-# Study period: 2000-02 to 2023-12
-# Breakpoint: 2009-07
+# Reproducible RF + Monte-Carlo permutation SHAP
+# Input: one row per 10-km grid cell in RF_input_10km.csv
 #
-# STL detrending:
-# s.window = "periodic"
-# t.window = 13, 19, 25, 31, 49, 73
+# Required columns:
+#   grid_id, AR1_change, biome_code,
+#   Elevation, CH, SSRD, MAP, PDSI, MAT, SM, VPD, kNDVI, HFP
 #
-# AR(1):
-# 60-month rolling window
-# stats::ar.ols()
+# Predictor convention from archived scripts:
+#   Elevation and CH = static values
+#   SSRD, MAP, PDSI, MAT, SM, VPD, kNDVI, HFP = Stage II minus Stage I
 #
-# Outputs:
-# 1. Six AR(1) multiband TIFFs
-# 2. Regional mean AR(1) CSV
-# 3. Regional Kendall CSV for Fig. S3b
-# 4. Pixel Kendall CSV for Fig. S3c-h
+# IMPORTANT:
+# The archived scripts use fixed ranger settings (mtry=sqrt(p),
+# min.node.size=5, 1000 trees). They do NOT contain a hyperparameter
+# grid search. Do not describe them as tuned unless a separate tuning
+# script/results are added and the models are rerun.
 # ============================================================
 
-
-# ============== 0. Packages ==============
-
-.safe_install <- function(pkgs) {
-  
-  miss <- pkgs[
-    !pkgs %in% rownames(installed.packages())
-  ]
-  
-  if (length(miss) > 0) {
-    
-    options(repos = c(
-      CRAN = "https://cloud.r-project.org"
-    ))
-    
-    install.packages(
-      miss,
-      dependencies = TRUE
-    )
-  }
-}
-
-.safe_install(c("terra", "lubridate", "readr"))
-
+options(repos = c(CRAN = "https://cloud.r-project.org"))
+pkgs <- c("data.table", "ranger")
+miss <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly = TRUE)]
+if (length(miss)) install.packages(miss, dependencies = TRUE)
 suppressPackageStartupMessages({
-  library(terra)
-  library(lubridate)
-  library(readr)
+  library(data.table)
+  library(ranger)
 })
 
+# ---------- EDIT PATHS ----------
+INPUT_CSV <- "D:/JEM_reproducibility/RF_input_10km.csv"
+OUT_DIR <- "D:/JEM_reproducibility/RF_SHAP_outputs"
+dir.create(OUT_DIR, recursive = TRUE, showWarnings = FALSE)
 
-# ============== 1. Parameters ==============
+# ---------- Archived analysis settings ----------
+SEED <- 2025L
+N_TREES <- 1000L
+MAX_MODEL_N <- 200000L
+MAX_SHAP_N <- 3000L
+BACKGROUND_N <- 500L
+SHAP_NSIM <- 64L
+MIN_BIOME_N <- 100L
 
-START_DATE <- as.Date("2000-02-01")
-END_DATE   <- as.Date("2023-12-01")
-
-BREAK_DATE <- as.Date("2009-07-01")
-
-T_WINDOWS <- c(13, 19, 25, 31, 49, 73)
-
-ROLLING_WINDOW <- 60
-
-ALPHA <- 0.05
-
-# STL settings
-S_WINDOW <- "periodic"
-
-# AR.OLS settings used in this reconstruction.
-# Please verify these against the original AR(1) calculation script.
-AR_ORDER_MAX <- 1
-AR_AIC <- FALSE
-AR_DEMEAN <- TRUE
-AR_INTERCEPT <- TRUE
-
-
-# ============== 2. Dates ==============
-
-dates <- seq(
-  START_DATE,
-  END_DATE,
-  by = "month"
+# Eight biome codes used in biome-specific RF/SHAP.
+biome_map <- c(
+  "1"  = "TrMBF",
+  "4"  = "TeBF",
+  "5"  = "TeCF",
+  "8"  = "TeGSS",
+  "9"  = "TeSS",
+  "10" = "MGS",
+  "11" = "TUN",
+  "13" = "DXS"
 )
 
-N_MONTHS <- length(dates)
+static_vars <- c("Elevation", "CH")
+dynamic_vars <- c("SSRD", "MAP", "PDSI", "MAT", "SM", "VPD", "kNDVI", "HFP")
+all_vars <- c(static_vars, dynamic_vars)
 
-if (N_MONTHS != 287) {
-  stop("Monthly date sequence is not 287 months.")
+dt <- data.table::fread(INPUT_CSV)
+required <- c("grid_id", "AR1_change", "biome_code", all_vars)
+missing_cols <- setdiff(required, names(dt))
+if (length(missing_cols)) stop("Missing columns: ", paste(missing_cols, collapse = ", "))
+
+dt <- dt[complete.cases(dt[, ..required])]
+dt[, biome_code := as.integer(biome_code)]
+dt <- dt[biome_code %in% as.integer(names(biome_map))]
+dt[, biome := unname(biome_map[as.character(biome_code)])]
+dt[, y := as.numeric(AR1_change)]
+
+predict_rf <- function(object, newdata) {
+  as.numeric(predict(object, data = as.data.frame(newdata))$predictions)
 }
 
-# Rolling-window endpoint dates
-ar_dates <- dates[
-  ROLLING_WINDOW:N_MONTHS
-]
-
-N_ROLL <- length(ar_dates)
-
-# Classification by window endpoint
-pre_index <- which(
-  ar_dates <= BREAK_DATE
-)
-
-post_index <- which(
-  ar_dates > BREAK_DATE
-)
-
-cat("Monthly observations:", N_MONTHS, "\n")
-cat("Rolling AR(1) observations:", N_ROLL, "\n")
-cat("Pre-breakpoint endpoints:", length(pre_index), "\n")
-cat("Post-breakpoint endpoints:", length(post_index), "\n")
-
-
-# ============== 3. Select input folder ==============
-
-cat("Select folder containing 287 monthly kNDVI TIFFs.\n")
-
-input_dir <- choose.dir(
-  caption = "Select monthly kNDVI TIFF folder"
-)
-
-if (is.na(input_dir)) {
-  stop("No input folder selected.")
-}
-
-files <- list.files(
-  input_dir,
-  pattern = "\\.(tif|tiff)$",
-  full.names = TRUE,
-  ignore.case = TRUE
-)
-
-if (length(files) != N_MONTHS) {
-  stop(
-    "Expected 287 TIFF files, but found ",
-    length(files)
+metrics <- function(obs, pred) {
+  denom <- sum((obs - mean(obs))^2)
+  data.frame(
+    n = length(obs),
+    RMSE = sqrt(mean((obs - pred)^2)),
+    MAE = mean(abs(obs - pred)),
+    R2 = if (denom > 0) 1 - sum((obs - pred)^2) / denom else NA_real_
   )
 }
 
+# Custom Monte-Carlo permutation approximation used in archived scripts.
+calculate_shap_mc <- function(object, background, newdata, nsim = 64L, seed = 2025L) {
+  background <- as.data.frame(background)
+  newdata <- as.data.frame(newdata)
+  feature_names <- names(newdata)
+  background <- background[, feature_names, drop = FALSE]
 
+  n <- nrow(newdata)
+  p <- ncol(newdata)
+  nb <- nrow(background)
+  if (n < 1L || p < 1L || nb < 1L) stop("Empty SHAP input.")
 
-# ============== 4. Sort monthly files ==============
+  set.seed(seed)
+  shap <- matrix(0, nrow = n, ncol = p, dimnames = list(NULL, feature_names))
+  baseline <- mean(predict_rf(object, background))
+  sampled_baseline <- numeric(n)
 
-# 文件名格式：YYYYMM.tif
-# 例如：200002.tif、200003.tif
+  for (s in seq_len(nsim)) {
+    bg_id <- sample.int(nb, size = n, replace = TRUE)
+    working <- background[bg_id, , drop = FALSE]
+    rownames(working) <- NULL
+    previous <- predict_rf(object, working)
+    sampled_baseline <- sampled_baseline + previous / nsim
 
-# 提取文件名（不含扩展名）
-file_names <- tools::file_path_sans_ext(
-  basename(files)
-)
-
-# 提取文件名中的连续6位数字
-month_keys <- regmatches(
-  file_names,
-  regexpr("[0-9]{6}", file_names)
-)
-
-# 检查是否识别成功
-if (any(nchar(month_keys) != 6)) {
-  stop(
-    "存在无法识别年月的文件，请检查文件名。"
-  )
-}
-
-# 检查月份是否合法
-month_num <- as.numeric(
-  substr(month_keys, 5, 6)
-)
-
-if (any(month_num < 1 | month_num > 12)) {
-  stop("发现非法月份，请检查文件名。")
-}
-
-# 检查重复月份
-if (anyDuplicated(month_keys)) {
-  stop("发现重复月份，请检查输入文件夹。")
-}
-
-# 按年月排序
-ord <- order(
-  as.numeric(month_keys)
-)
-
-files <- files[ord]
-
-month_keys <- month_keys[ord]
-
-# 生成理论月份序列
-expected_keys <- format(
-  dates,
-  "%Y%m"
-)
-
-# 检查缺失月份
-missing_months <- setdiff(
-  expected_keys,
-  month_keys
-)
-
-# 检查多余月份
-extra_months <- setdiff(
-  month_keys,
-  expected_keys
-)
-
-if (length(missing_months) > 0) {
-  
-  stop(
-    paste0(
-      "缺失月份：",
-      paste(missing_months, collapse = ", ")
-    )
-  )
-}
-
-if (length(extra_months) > 0) {
-  
-  stop(
-    paste0(
-      "存在多余月份：",
-      paste(extra_months, collapse = ", ")
-    )
-  )
-}
-
-# 最终核对
-if (!identical(month_keys, expected_keys)) {
-  stop("月份排序或数据匹配存在问题。")
-}
-
-cat("\n月度kNDVI文件检查通过！\n")
-
-cat("文件数量：", length(files), "\n")
-
-cat("第一期：", month_keys[1], "\n")
-
-cat("最后一期：", month_keys[length(month_keys)], "\n")
-
-cat("时间范围：2000.02—2023.12\n")
-
-print(head(basename(files), 6))
-
-print(tail(basename(files), 6))
-
-
-
-# ============== 5. Load raster stack ==============
-
-kndvi <- rast(files)
-
-names(kndvi) <- format(
-  dates,
-  "%Y_%m"
-)
-
-# Check geometry
-for (i in seq_len(nlyr(kndvi))) {
-  
-  if (!compareGeom(
-    kndvi[[1]],
-    kndvi[[i]],
-    stopOnError = FALSE
-  )) {
-    stop(
-      "Raster geometry mismatch at file: ",
-      basename(files[i])
-    )
-  }
-}
-
-cat("Raster stack loaded.\n")
-print(kndvi)
-
-
-# ============== 6. Output directory ==============
-
-out_dir <- choose.dir(
-  caption = "Select output directory"
-)
-
-if (is.na(out_dir)) {
-  stop("No output directory selected.")
-}
-
-dir.create(
-  out_dir,
-  recursive = TRUE,
-  showWarnings = FALSE
-)
-
-
-# ============== 7. Kendall function ==============
-
-kendall_test <- function(y) {
-  
-  y <- as.numeric(y)
-  
-  valid <- which(is.finite(y))
-  
-  if (length(valid) < 3) {
-    return(c(tau = NA_real_, p = NA_real_))
-  }
-  
-  if (length(unique(y[valid])) < 2) {
-    return(c(tau = NA_real_, p = NA_real_))
-  }
-  
-  result <- tryCatch(
-    cor.test(
-      valid,
-      y[valid],
-      method = "kendall",
-      exact = FALSE
-    ),
-    error = function(e) NULL
-  )
-  
-  if (is.null(result)) {
-    return(c(tau = NA_real_, p = NA_real_))
-  }
-  
-  c(
-    tau = unname(result$estimate),
-    p = result$p.value
-  )
-}
-
-
-# ============== 8. Calculate one pixel ==============
-
-calculate_pixel <- function(v, t_window) {
-  
-  v <- as.numeric(v)
-  
-  # Require complete monthly observations
-  if (
-    length(v) != N_MONTHS ||
-    any(!is.finite(v))
-  ) {
-    return(
-      rep(NA_real_, N_ROLL + 6)
-    )
-  }
-  
-  # STL decomposition
-  ts_data <- ts(
-    v,
-    start = c(2000, 2),
-    frequency = 12
-  )
-  
-  stl_result <- tryCatch(
-    stats::stl(
-      ts_data,
-      s.window = S_WINDOW,
-      t.window = t_window
-    ),
-    error = function(e) NULL
-  )
-  
-  if (is.null(stl_result)) {
-    return(
-      rep(NA_real_, N_ROLL + 6)
-    )
-  }
-  
-  # STL remainder
-  residual <- as.numeric(
-    stl_result$time.series[, "remainder"]
-  )
-  
-  # Rolling AR(1)
-  ar_values <- rep(
-    NA_real_,
-    N_ROLL
-  )
-  
-  for (i in seq_len(N_ROLL)) {
-    
-    x <- residual[
-      i:(i + ROLLING_WINDOW - 1)
-    ]
-    
-    if (
-      any(!is.finite(x)) ||
-      sd(x) == 0
-    ) {
-      next
-    }
-    
-    fit <- tryCatch(
-      stats::ar.ols(
-        x,
-        aic = AR_AIC,
-        order.max = AR_ORDER_MAX,
-        demean = AR_DEMEAN,
-        intercept = AR_INTERCEPT
-      ),
-      error = function(e) NULL
-    )
-    
-    if (
-      !is.null(fit) &&
-      length(fit$ar) >= 1
-    ) {
-      ar_values[i] <- as.numeric(
-        fit$ar[1]
-      )
+    feature_order <- sample.int(p)
+    for (j in feature_order) {
+      working[[j]] <- newdata[[j]]
+      current <- predict_rf(object, working)
+      shap[, j] <- shap[, j] + (current - previous) / nsim
+      previous <- current
     }
   }
-  
-  # Kendall statistics
-  full_result <- kendall_test(
-    ar_values
+
+  attr(shap, "baseline") <- baseline
+  attr(shap, "sampled_baseline") <- sampled_baseline
+  attr(shap, "additivity_error") <-
+    predict_rf(object, newdata) - baseline - rowSums(shap)
+  shap
+}
+
+# ---------- A. Overall RF + SHAP ----------
+# This reproduces the archived whole-region model settings.
+set.seed(20251113L)
+overall_dt <- copy(dt)
+if (nrow(overall_dt) > 200000L) {
+  overall_dt <- overall_dt[sample.int(.N, 200000L)]
+}
+
+set.seed(2025L)
+train_id <- sample.int(nrow(overall_dt), floor(0.8 * nrow(overall_dt)))
+train <- overall_dt[train_id]
+test  <- overall_dt[-train_id]
+
+overall_rf <- ranger::ranger(
+  y ~ .,
+  data = as.data.frame(train[, c("y", all_vars), with = FALSE]),
+  num.trees = 1000,
+  mtry = max(1, floor(sqrt(length(all_vars)))),
+  min.node.size = 5,
+  importance = "impurity",
+  respect.unordered.factors = "partition",
+  seed = 2025
+)
+
+overall_perf <- rbind(
+  cbind(split = "train", metrics(train$y, predict_rf(overall_rf, train[, ..all_vars]))),
+  cbind(split = "test",  metrics(test$y,  predict_rf(overall_rf, test[, ..all_vars])))
+)
+fwrite(overall_perf, file.path(OUT_DIR, "overall_RF_performance.csv"))
+
+set.seed(2025L)
+shap_id <- sample.int(nrow(overall_dt), min(30000L, nrow(overall_dt)))
+X_shap <- as.data.frame(overall_dt[shap_id, ..all_vars])
+y_shap <- overall_dt$y[shap_id]
+
+set.seed(2025L)
+background <- as.data.frame(train[sample.int(nrow(train), min(2000L, nrow(train))), ..all_vars])
+
+overall_shap <- calculate_shap_mc(
+  overall_rf, background, X_shap,
+  nsim = 64L, seed = 3025L
+)
+
+saveRDS(
+  list(model = overall_rf, performance = overall_perf,
+       shap = overall_shap, X_shap = X_shap,
+       background = background, y_shap = y_shap,
+       settings = list(seed = 2025, sample_seed = 20251113,
+                       trees = 1000, mtry = floor(sqrt(length(all_vars))),
+                       min.node.size = 5, train_fraction = 0.8,
+                       max_samples = 200000, shap_n = 30000,
+                       background_n = 2000, shap_nsim = 64,
+                       shap_seed = 3025)),
+  file.path(OUT_DIR, "overall_RF_SHAP.rds")
+)
+
+# ---------- B. Biome-specific RF + SHAP ----------
+performance_list <- list()
+importance_list <- list()
+
+for (code_chr in names(biome_map)) {
+  code_i <- as.integer(code_chr)
+  biome_name <- unname(biome_map[code_chr])
+  message("Biome: ", biome_name, " (code ", code_i, ")")
+
+  group_dt <- copy(dt[biome_code == code_i])
+  if (nrow(group_dt) < MIN_BIOME_N) {
+    warning(biome_name, " has fewer than ", MIN_BIOME_N, " complete cells; skipped.")
+    next
+  }
+
+  set.seed(SEED + code_i)
+  if (nrow(group_dt) > MAX_MODEL_N) {
+    group_dt <- group_dt[sample.int(.N, MAX_MODEL_N)]
+  }
+
+  model_data <- as.data.frame(group_dt[, c("y", all_vars), with = FALSE])
+  train_id <- sample.int(nrow(model_data), floor(0.8 * nrow(model_data)))
+  train_data <- model_data[train_id, , drop = FALSE]
+  test_data <- model_data[-train_id, , drop = FALSE]
+
+  used_features <- all_vars[
+    vapply(train_data[all_vars], function(x) length(unique(x)) > 1L, logical(1))
+  ]
+  if (length(used_features) < 2L) {
+    warning(biome_name, " has fewer than two non-constant predictors; skipped.")
+    next
+  }
+
+  rf <- ranger::ranger(
+    x = train_data[used_features],
+    y = train_data$y,
+    num.trees = N_TREES,
+    mtry = max(1, floor(sqrt(length(used_features)))),
+    min.node.size = 5,
+    importance = "none",
+    seed = SEED + code_i
   )
-  
-  pre_result <- kendall_test(
-    ar_values[pre_index]
+
+  train_pred <- predict_rf(rf, train_data[used_features])
+  test_pred <- predict_rf(rf, test_data[used_features])
+  perf <- rbind(
+    cbind(biome = biome_name, split = "train", metrics(train_data$y, train_pred)),
+    cbind(biome = biome_name, split = "test", metrics(test_data$y, test_pred))
   )
-  
-  post_result <- kendall_test(
-    ar_values[post_index]
+  performance_list[[biome_name]] <- perf
+
+  # Background samples are drawn only from the training data.
+  background_i <- train_data[
+    sample.int(nrow(train_data), min(BACKGROUND_N, nrow(train_data))),
+    used_features, drop = FALSE
+  ]
+
+  # Explanation samples are drawn from the biome's full model_data.
+  shap_id <- sample.int(nrow(model_data), min(MAX_SHAP_N, nrow(model_data)))
+  X_shap_i <- model_data[shap_id, used_features, drop = FALSE]
+
+  shap_i <- calculate_shap_mc(
+    object = rf,
+    background = background_i,
+    newdata = X_shap_i,
+    nsim = SHAP_NSIM,
+    seed = SEED + 1000L + code_i
   )
-  
-  c(
-    ar_values,
-    full_result,
-    pre_result,
-    post_result
+
+  imp <- data.table(
+    biome = biome_name,
+    feature = colnames(shap_i),
+    mean_abs_shap = colMeans(abs(shap_i))
+  )[order(-mean_abs_shap)]
+
+  importance_list[[biome_name]] <- imp
+
+  fwrite(
+    cbind(data.table(row_id = seq_len(nrow(shap_i))), as.data.table(shap_i)),
+    file.path(OUT_DIR, paste0(biome_name, "_SHAP_values.csv"))
+  )
+  fwrite(imp, file.path(OUT_DIR, paste0(biome_name, "_SHAP_importance.csv")))
+  saveRDS(
+    list(model = rf, performance = perf, shap = shap_i,
+         X_shap = X_shap_i, background = background_i,
+         used_features = used_features,
+         settings = list(seed = SEED, biome_code = code_i,
+                         model_seed = SEED + code_i,
+                         shap_seed = SEED + 1000L + code_i,
+                         trees = N_TREES, mtry = floor(sqrt(length(used_features))),
+                         min.node.size = 5, train_fraction = 0.8,
+                         max_model_n = MAX_MODEL_N,
+                         max_shap_n = MAX_SHAP_N,
+                         background_n = BACKGROUND_N,
+                         shap_nsim = SHAP_NSIM)),
+    file.path(OUT_DIR, paste0(biome_name, "_RF_SHAP.rds"))
   )
 }
 
-
-# ============== 9. Calculate six windows ==============
-
-results <- list()
-
-for (tw in T_WINDOWS) {
-  
-  cat("\n================================\n")
-  cat("Processing t.window =", tw, "\n")
-  cat("================================\n")
-  
-  out_tif <- file.path(
-    out_dir,
-    paste0(
-      "AR1_twindow",
-      tw,
-      "_new200907.tif"
-    )
-  )
-  
-  r <- terra::app(
-    kndvi,
-    fun = function(v) {
-      calculate_pixel(v, tw)
-    },
-    cores = 1,
-    filename = out_tif,
-    overwrite = TRUE,
-    wopt = list(
-      datatype = "FLT4S",
-      gdal = c("COMPRESS=LZW")
-    )
-  )
-  
-  names(r) <- c(
-    paste0(
-      "AR1_",
-      format(ar_dates, "%Y%m")
-    ),
-    "tau_full",
-    "p_full",
-    "tau_pre",
-    "p_pre",
-    "tau_post",
-    "p_post"
-  )
-  
-  results[[as.character(tw)]] <- r
-  
-  cat(
-    "Saved:",
-    out_tif,
-    "\n"
-  )
+if (length(performance_list)) {
+  fwrite(rbindlist(performance_list), file.path(OUT_DIR, "biome_RF_performance.csv"))
+}
+if (length(importance_list)) {
+  fwrite(rbindlist(importance_list), file.path(OUT_DIR, "biome_SHAP_importance_all.csv"))
 }
 
-
-# ============== 10. Regional mean AR(1) ==============
-
-regional_data <- list()
-
-for (tw in T_WINDOWS) {
-  
-  r <- results[[as.character(tw)]]
-  
-  ar_raster <- r[[
-    seq_len(N_ROLL)
-  ]]
-  
-  regional_mean <- terra::global(
-    ar_raster,
-    fun = "mean",
-    na.rm = TRUE
-  )[, 1]
-  
-  regional_data[[as.character(tw)]] <- data.frame(
-    date = ar_dates,
-    t_window = tw,
-    AR1 = regional_mean
-  )
-}
-
-regional_df <- do.call(
-  rbind,
-  regional_data
-)
-
-write.csv(
-  regional_df,
-  file.path(
-    out_dir,
-    "Regional_mean_AR1_new200907.csv"
-  ),
-  row.names = FALSE
-)
-
-
-# ============== 11. Regional Kendall statistics ==============
-
-regional_tau <- list()
-
-for (tw in T_WINDOWS) {
-  
-  d <- regional_data[[as.character(tw)]]
-  
-  y <- d$AR1
-  
-  full <- kendall_test(y)
-  
-  before <- kendall_test(
-    y[pre_index]
-  )
-  
-  after <- kendall_test(
-    y[post_index]
-  )
-  
-  regional_tau[[as.character(tw)]] <- data.frame(
-    t.window = tw,
-    After = after["tau"],
-    Before = before["tau"],
-    Full = full["tau"],
-    After_p = after["p"],
-    Before_p = before["p"],
-    Full_p = full["p"]
-  )
-}
-
-regional_tau_df <- do.call(
-  rbind,
-  regional_tau
-)
-
-write.csv(
-  regional_tau_df,
-  file.path(
-    out_dir,
-    "kendall_tau_segmented_new200907.csv"
-  ),
-  row.names = FALSE
-)
-
-
-# ============== 12. Pixel-level Kendall CSV ==============
-
-histogram_list <- list()
-
-for (tw in T_WINDOWS) {
-  
-  cat(
-    "\nExtracting pixel Kendall values:",
-    tw,
-    "\n"
-  )
-  
-  r <- results[[as.character(tw)]]
-  
-  tau_pre <- values(
-    r[["tau_pre"]],
-    mat = FALSE
-  )
-  
-  p_pre <- values(
-    r[["p_pre"]],
-    mat = FALSE
-  )
-  
-  tau_post <- values(
-    r[["tau_post"]],
-    mat = FALSE
-  )
-  
-  p_post <- values(
-    r[["p_post"]],
-    mat = FALSE
-  )
-  
-  pre_df <- data.frame(
-    t.window = tw,
-    period = "2000.02-2009.07",
-    kendall_tau = tau_pre,
-    p = p_pre
-  )
-  
-  post_df <- data.frame(
-    t.window = tw,
-    period = "2009.08-2023.12",
-    kendall_tau = tau_post,
-    p = p_post
-  )
-  
-  histogram_list[[as.character(tw)]] <- rbind(
-    pre_df,
-    post_df
-  )
-}
-
-histogram_df <- do.call(
-  rbind,
-  histogram_list
-)
-
-histogram_df <- histogram_df[
-  is.finite(histogram_df$kendall_tau) &
-    is.finite(histogram_df$p),
-]
-
-write.csv(
-  histogram_df,
-  file.path(
-    out_dir,
-    "histogram_source_tau_new200907.csv"
-  ),
-  row.names = FALSE
-)
-
-
-# ============== 13. Summary ==============
-
-sample_summary <- aggregate(
-  kendall_tau ~ t.window + period,
-  data = histogram_df[
-    histogram_df$p < ALPHA,
-  ],
-  FUN = length
-)
-
-names(sample_summary)[3] <- "significant_pixels"
-
-write.csv(
-  sample_summary,
-  file.path(
-    out_dir,
-    "Significant_pixel_counts_new200907.csv"
-  ),
-  row.names = FALSE
-)
-
-
-# ============== 14. Save settings ==============
-
-settings <- data.frame(
-  Parameter = c(
-    "Start",
-    "End",
-    "Breakpoint",
-    "STL_s.window",
-    "STL_t.window",
-    "Rolling_window_months",
-    "AR_order_max",
-    "AR_AIC",
-    "AR_demean",
-    "AR_intercept",
-    "Significance_level"
-  ),
-  Value = c(
-    "2000-02",
-    "2023-12",
-    "2009-07",
-    S_WINDOW,
-    paste(T_WINDOWS, collapse = ","),
-    ROLLING_WINDOW,
-    AR_ORDER_MAX,
-    AR_AIC,
-    AR_DEMEAN,
-    AR_INTERCEPT,
-    ALPHA
-  )
-)
-
-write.csv(
-  settings,
-  file.path(
-    out_dir,
-    "Calculation_settings.csv"
-  ),
-  row.names = FALSE
-)
-
-cat("\n====================================\n")
-cat("All calculations completed.\n")
-cat("Output folder:", out_dir, "\n")
-cat("====================================\n")
+capture.output(sessionInfo(), file = file.path(OUT_DIR, "R_sessionInfo.txt"))
+message("RF/SHAP workflow completed.")
