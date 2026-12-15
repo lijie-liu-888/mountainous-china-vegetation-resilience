@@ -1,0 +1,472 @@
+# ============== 0) 依赖 ==============
+.safe_install <- function(pkgs){
+  repos1 <- c(CRAN="https://cloud.r-project.org")
+  repos2 <- c(CRAN="https://mirrors.tuna.tsinghua.edu.cn/CRAN")
+  miss <- pkgs[!pkgs %in% rownames(installed.packages())]
+  if (length(miss)){
+    options(repos=repos1)
+    tryCatch(install.packages(miss, dependencies=TRUE),
+             error=function(e){ options(repos=repos2); install.packages(miss, dependencies=TRUE) })
+  }
+}
+.safe_install(c("readr","readxl","lubridate","tools","terra"))
+suppressPackageStartupMessages({
+  library(readr); library(readxl); library(lubridate); library(tools); library(terra)
+})
+
+# ============== 1) 参数（按需修改） ==============
+files <- list(
+  `13` = "H:/photo data/鲁棒性测试/改变窗口宽度/AR1_twindow13.tif",
+  `19` = "H:/photo data/鲁棒性测试/改变窗口宽度/AR1_twindow19.tif",
+  `25` = "H:/photo data/鲁棒性测试/改变窗口宽度/AR1_twindow25.tif",
+  `31` = "H:/photo data/鲁棒性测试/改变窗口宽度/AR1_twindow31.tif",
+  `49` = "H:/photo data/鲁棒性测试/改变窗口宽度/AR1_twindow49.tif",
+  `73` = "H:/photo data/鲁棒性测试/改变窗口宽度/AR1_twindow73.tif"  # ← 一定要是字符串
+)
+
+# 如果用 CSV/XLSX 才需要（TIF 不用）
+time_col  <- "date"
+value_col <- "AR1"
+
+break_label <- "Breakpoint: 2009.07"
+break_year  <- 2009 + (7-1)/12
+
+start_date <- as.Date("2000-02-01")
+end_date   <- as.Date("2023-12-01")
+
+cols <- c(`13`="#4B2C82", `19`="#3D5BA9", `25`="#1FB5B7",
+          `31`="#2EB7A0", `49`="#C7D261", `73`="#F0D24A")
+
+out_png <- "E:/photo data/鲁棒性测试/bbbFig_a_mean_AR1.png"
+
+# ============== 2) 工具函数 ==============
+dec_year <- function(d){ lubridate::year(d) + (lubridate::month(d)-1)/12 }
+
+# 读一条序列：自动识别 CSV/XLSX/TIF
+read_series <- function(path){
+  ext <- tolower(file_ext(path))
+  months <- seq(start_date, end_date, by="1 month")
+  if (ext %in% c("csv","txt")){
+    df  <- suppressMessages(readr::read_csv(path, show_col_types = FALSE))
+    stopifnot(time_col %in% names(df), value_col %in% names(df))
+    tt  <- df[[time_col]]
+    if (inherits(tt,"Date")) tdec <- dec_year(tt)
+    else if (is.numeric(tt)) tdec <- as.numeric(tt)
+    else {
+      s <- as.character(tt)
+      if (all(grepl("^\\d{4}-\\d{2}$", s)))      tdec <- dec_year(as.Date(paste0(s,"-01")))
+      else if (all(grepl("^\\d{6}$", s)))        tdec <- dec_year(as.Date(paste0(s,"01"), "%Y%m%d"))
+      else if (all(nchar(s)>=7 & grepl("^\\d{4}-\\d{2}", s))) tdec <- dec_year(as.Date(substr(s,1,7) |> paste0("-01")))
+      else tdec <- as.numeric(s)
+    }
+    yy <- as.numeric(df[[value_col]])
+    keep <- is.finite(tdec) & is.finite(yy) & tdec >= dec_year(start_date) & tdec <= dec_year(end_date)
+    yy[yy < -1 | yy > 1] <- NA_real_
+    list(t=tdec[keep], y=yy[keep])
+  } else if (ext %in% c("xlsx","xls")){
+    df  <- suppressMessages(readxl::read_excel(path))
+    stopifnot(time_col %in% names(df), value_col %in% names(df))
+    tt  <- df[[time_col]]
+    if (inherits(tt,"Date")) tdec <- dec_year(tt) else tdec <- as.numeric(tt)
+    yy <- as.numeric(df[[value_col]])
+    keep <- is.finite(tdec) & is.finite(yy) & tdec >= dec_year(start_date) & tdec <= dec_year(end_date)
+    yy[yy < -1 | yy > 1] <- NA_real_
+    list(t=tdec[keep], y=yy[keep])
+  } else if (ext %in% c("tif","tiff")){
+    r <- rast(path)
+    # ① 多波段：每个波段做区域平均 → 得到月序列
+    if (nlyr(r) > 1){
+      m <- as.numeric(terra::global(r, mean, na.rm = TRUE)[,1])
+      # 清理异常
+      m[!is.finite(m) | m < -1 | m > 1] <- NA_real_
+      k <- min(length(m), length(months))
+      list(t = dec_year(months[seq_len(k)]), y = m[seq_len(k)])
+    } else {
+      # ② 单波段但 1×N/N×1：按行取值作为时序
+      v <- as.numeric(values(r, mat=FALSE))
+      v[!is.finite(v) | v < -1 | v > 1] <- NA_real_
+      k <- min(length(v), length(months))
+      list(t = dec_year(months[seq_len(k)]), y = v[seq_len(k)])
+    }
+  } else stop("不支持的文件类型：", ext)
+}
+
+# ============== 3) 读取并体检 ==============
+# 路径存在性检查
+miss <- names(files)[!file.exists(unlist(files))]
+if (length(miss)) stop("这些 t.window 的文件路径不存在：", paste(miss, collapse=", "))
+
+series_raw <- lapply(files, read_series)
+
+# 丢弃空/全 NA 的序列并给出提示
+series <- list()
+for (nm in names(series_raw)){
+  yy <- series_raw[[nm]]$y
+  tt <- series_raw[[nm]]$t
+  ok <- is.finite(yy) & is.finite(tt)
+  yy <- yy[ok]; tt <- tt[ok]
+  if (length(yy) < 3){
+    warning("t.window=", nm, " 序列为空或有效点过少，已跳过。")
+  } else {
+    series[[nm]] <- list(t=tt, y=yy)
+    cat(sprintf("t.window=%s: n=%d  range[y]=[%.3f, %.3f]\n",
+                nm, length(yy), min(yy, na.rm=TRUE), max(yy, na.rm=TRUE)))
+  }
+}
+if (!length(series)) stop("所有序列均为空，请检查输入文件内容。")
+
+# ============== 4) 出图（复刻参考图样式） ==============
+# 安全开启位图
+dir.create(dirname(out_png), showWarnings = FALSE, recursive = TRUE)
+tryCatch(png(out_png, width=1300, height=900, res=300, pointsize=7),
+         error=function(e){
+           message("png() 失败，改存 PDF：", conditionMessage(e))
+           pdf(sub("\\.png$",".pdf", out_png), width=1300/300*72, height=900/300*72)
+         })
+
+op <- par(
+  mar = c(4.4, 4.8, 2.8, 1.8),
+  mgp = c(1.7, 0.4, 0),  # ← 轴标题和刻度数字更靠近轴线
+  tcl = -0.1,
+  xaxs = "i", yaxs = "i",
+  lwd = 1, lend = 2,
+  cex.lab  = 0.9,        # 轴标题字号
+  cex.axis = 0.85        # 刻度数字字号
+)
+
+# 轴范围（只用有限值计算，兜底范围以免 Inf）
+all_t <- unlist(lapply(series, `[[`, "t"))
+all_y <- unlist(lapply(series, `[[`, "y"))
+all_t <- all_t[is.finite(all_t)]; all_y <- all_y[is.finite(all_y)]
+xlim   <- c(2004, 2026)                 # ← 改动1：2005 前留约 1 年空白，右侧延到 2026
+ylim <- if (length(all_y)) range(all_y) else c(0, 0.6)
+ylim[1] <- max(0, ylim[1]-0.02); ylim[2] <- min(0.55, ylim[2]+0.03)
+
+xticks <- c(2005, 2010, 2015, 2020, 2025)  # ← 改动2：确保轴标签包含 2025
+yticks <- pretty(ylim, 6)
+
+# 底板
+plot(NA, xlim=xlim, ylim=ylim, xlab="Year", ylab="Mean AR(1)", xaxt="n", yaxt="n", frame.plot=TRUE)
+axis(1, at=xticks[xticks>=floor(xlim[1]) & xticks<=ceiling(xlim[2])], lwd=1, lwd.ticks=1, cex.axis = 0.8)
+axis(2, at=yticks, labels=sprintf("%.1f", yticks), las=1, lwd=1, lwd.ticks=1, cex.axis = 0.7)
+mtext(break_label, side=3, line=0.8, cex=0.8)
+abline(v=break_year, lty=2, col="grey35", lwd=1.2)
+
+# 画线（断点前虚线，后实线）
+for (nm in names(series)){
+  tt <- series[[nm]]$t; yy <- series[[nm]]$y
+  pre <- tt <= break_year; post <- tt > break_year
+  if (any(pre, na.rm=TRUE))  lines(tt[pre],  yy[pre],  col=cols[[nm]], lwd=1, lty=2)
+  if (any(post, na.rm=TRUE)) lines(tt[post], yy[post], col=cols[[nm]], lwd=1, lty=1)
+}
+
+# 图例
+legend("topright", inset = c(0.20, 0.01),  # ← 横向 20% 的缩进，越大越靠左
+       bty="n", ncol=2, cex=0.7,
+       legend=paste0("t.window=", names(series)),
+       col=cols[names(series)], lwd=2, seg.len=2, x.intersp=1, y.intersp=1.1)
+
+mtext("a", side=3, adj=0.02, line=0.2, font=2)
+
+par(op); dev.off()
+cat("Saved figure:", out_png, "\n")
+
+
+## ================== 0) 依赖 ==================
+.safe_install <- function(pkgs){
+  repos1 <- c(CRAN="https://cloud.r-project.org")
+  repos2 <- c(CRAN="https://mirrors.tuna.tsinghua.edu.cn/CRAN")
+  miss <- pkgs[!pkgs %in% rownames(installed.packages())]
+  if (length(miss)) {
+    options(repos=repos1)
+    tryCatch(install.packages(miss, dependencies=TRUE),
+             error=function(e){ options(repos=repos2); install.packages(miss, dependencies=TRUE) })
+  }
+}
+.safe_install(c("readr"))
+
+suppressPackageStartupMessages(library(readr))
+
+## ================== 1) 路径 ==================
+csv_path <- "H:/photo data/鲁棒性测试/新断点/kendall_tau_segmented_corrected.csv"   # ← 换成你的 CSV
+out_png  <- "H:/photo data/鲁棒性测试/改变窗口宽度/b.png" # ← 输出图像
+
+## ================== 2) 读取 & 弹性映射 ==================
+df <- suppressMessages(readr::read_csv(csv_path, show_col_types = FALSE))
+stopifnot(nrow(df) > 0)
+
+# 小工具：模糊匹配列名（大小写不敏感）
+.pick1 <- function(patterns, nm = names(df)) {
+  ix <- grep(paste(patterns, collapse="|"), nm, ignore.case = TRUE)
+  if (length(ix)) ix[1] else NA_integer_
+}
+
+# 识别列：t.window、三条 τ、三条 p（或显著性代码）
+i_tw     <- .pick1(c("^t[_\\.]?window$", "twindow", "window", "^tw$"))
+i_after  <- .pick1(c("after", "post"))           # 断点后 Kendall τ
+i_before <- .pick1(c("before", "pre"))           # 断点前 Kendall τ
+i_full   <- .pick1(c("full", "overall", "all"))  # 全时段 Kendall τ
+
+# p 值或显著性列（任选其一，优先 p 值）
+i_p_after  <- .pick1(c("after.*p", "post.*p", "p.*after", "p.*post"))
+i_p_before <- .pick1(c("before.*p", "pre.*p", "p.*before", "p.*pre"))
+i_p_full   <- .pick1(c("full.*p", "overall.*p", "p.*full", "p.*overall"))
+
+i_sig_after  <- .pick1(c("after.*sig", "post.*sig", "sig.*after", "sig.*post"))
+i_sig_before <- .pick1(c("before.*sig", "pre.*sig", "sig.*before", "sig.*pre"))
+i_sig_full   <- .pick1(c("full.*sig", "overall.*sig", "sig.*full", "sig.*overall"))
+
+# 必要列检查
+need_ix <- c(i_tw, i_after, i_before, i_full)
+if (any(is.na(need_ix))) {
+  stop("CSV 中缺少必要列。至少需要：t.window + After + Before + Full 三条 τ。\n",
+       "自动识别到的列索引 = ", paste(need_ix, collapse = ", "))
+}
+
+x  <- df[[i_tw]]
+ya <- df[[i_after]]
+yb <- df[[i_before]]
+yf <- df[[i_full]]
+
+# 排序（按 t.window 升序）
+ord <- order(x)
+x  <- x[ord]; ya <- ya[ord]; yb <- yb[ord]; yf <- yf[ord]
+p_after  <- if (!is.na(i_p_after))  as.numeric(df[[i_p_after ]][ord]) else NA_real_
+p_before <- if (!is.na(i_p_before)) as.numeric(df[[i_p_before]][ord]) else NA_real_
+p_full   <- if (!is.na(i_p_full))   as.numeric(df[[i_p_full  ]][ord]) else NA_real_
+
+sig_after_csv  <- if (!is.na(i_sig_after )) as.character(df[[i_sig_after ]][ord]) else NA
+sig_before_csv <- if (!is.na(i_sig_before)) as.character(df[[i_sig_before]][ord]) else NA
+sig_full_csv   <- if (!is.na(i_sig_full  )) as.character(df[[i_sig_full  ]][ord]) else NA
+
+# p → 星号；若已有显著性列则优先用显著性列
+.star_from_p <- function(p){
+  ifelse(is.na(p), "",
+         ifelse(p < 0.001, "***",
+                ifelse(p < 0.01,  "**",
+                       ifelse(p <= 0.05, "*", "ns"))))
+}
+sa <- ifelse(!is.na(sig_after_csv),  sig_after_csv,  .star_from_p(p_after))
+sb <- ifelse(!is.na(sig_before_csv), sig_before_csv, .star_from_p(p_before))
+sf <- ifelse(!is.na(sig_full_csv),   sig_full_csv,   .star_from_p(p_full))
+
+# 规范化：去掉多余空白
+.fix_sig <- function(s) { s <- trimws(as.character(s)); s[is.na(s)] <- ""; s }
+sa <- .fix_sig(sa); sb <- .fix_sig(sb); sf <- .fix_sig(sf)
+
+## ================== 3) 画图（复刻样式） ==================
+# 颜色（与前面一致）
+col_after  <- "#4B2C82"  # 紫：After breakpoint
+col_before <- "#2EB7A0"  # 青：Before breakpoint
+col_full   <- "#F0D24A"  # 黄：Full time series
+
+# 画布
+dir.create(dirname(out_png), showWarnings = FALSE, recursive = TRUE)
+png(out_png, width = 800, height = 900, res = 300, pointsize = 7)
+
+op <- par(
+  mar = c(4.6, 4.8, 2.6, 1.6),  # 下左上右
+  mgp = c(1.1, 0.3, 0),         # 轴标题/刻度到轴线的距离
+  tcl = -0.1,
+  xaxs = "i", yaxs = "i",
+  lwd  = 1.0, lend = 2,
+  cex.lab = 0.7, cex.axis = 0.3, cex.main = 0.8
+)
+
+# 坐标范围与刻度
+xr <- range(x, na.rm = TRUE)
+xpad <- 2
+xlim <- c(xr[1] - xpad, xr[2] + xpad)
+
+yr <- range(c(ya, yb, yf), na.rm = TRUE)
+yr <- pmax(pmin(yr,  1.05), -1.05)         # 限制在 [-1.05, 1.05]
+ypad <- 2
+ylim <- c(max(-1.05, min(yr) - ypad), min(1.05, max(yr) + ypad))
+
+yticks <- seq(-1.0, 1.0, by = 0.5)
+
+# 底板
+plot(NA, xlim = xlim, ylim = ylim,
+     xlab = "", ylab = "", xaxt = "n", yaxt = "n", frame.plot = TRUE)
+axis(1, at = pretty(x), lwd = 1, lwd.ticks = 1, cex.axis = 0.8)
+axis(2, at = yticks, labels = sprintf("%.1f", yticks), las = 1, lwd = 1, lwd.ticks = 1, cex.axis = 0.8)
+
+# 轴标题（与参考图一致样式）
+mtext(expression(paste("AR(1) Kendall ", tau)), side = 2, line = 1.8, cex = 0.8, font = 2)
+mtext(expression(italic(t) * ".window"), side = 1, line = 1.8, cex = 0.9, font = 2)
+
+# y=0 虚线
+abline(h = 0, lty = 2, lwd = 1.0, col = "grey35")
+
+# 三条线 + 实心点
+lines(x, ya, col = col_after,  lwd = 2); points(x, ya, col = col_after,  pch = 16, cex = 1)
+lines(x, yb, col = col_before, lwd = 2); points(x, yb, col = col_before, pch = 16, cex = 1)
+lines(x, yf, col = col_full,   lwd = 2); points(x, yf, col = col_full,   pch = 16, cex = 1)
+
+# 显著性标记（正值在上方，负值在下方；"ns" 也标）
+.y_off <- function(y) ifelse(y >= 0, 0.05, -0.05)
+text(x, ya + .y_off(ya), labels = sa, cex = 0.8, col = col_after,  xpd = NA)
+text(x, yb + .y_off(yb), labels = sb, cex = 0.8, col = col_before, xpd = NA)
+text(x, yf + .y_off(yf), labels = sf, cex = 0.8, col = col_full,   xpd = NA)
+
+# 图例（与参考图位置/大小）
+legend("topleft", inset = c(0.3, 0.3), bty = "n", ncol = 1, cex = 0.75,
+       legend = c("After breakpoint", "Before breakpoint", "Full time series"),
+       col    = c(col_after,          col_before,          col_full),
+       lwd    = 2, pch = 16, pt.cex = 0.9, seg.len = 1.5,
+       x.intersp = 0.6, y.intersp = 1.0)
+
+# 面板角标
+mtext("b", side = 3, adj = 0.02, line = 0.1, font = 2)
+
+par(op); dev.off()
+cat("Saved figure to: ", out_png, "\n", sep = "")
+
+
+
+## =============== 0) 依赖 ===============
+.safe_install <- function(pkgs){
+  repos1 <- c(CRAN="https://cloud.r-project.org")
+  repos2 <- c(CRAN="https://mirrors.tuna.tsinghua.edu.cn/CRAN")
+  miss <- pkgs[!pkgs %in% rownames(installed.packages())]
+  if (length(miss)) {
+    options(repos = repos1)
+    tryCatch(install.packages(miss, dependencies = TRUE),
+             error = function(e){
+               options(repos = repos2)
+               install.packages(miss, dependencies = TRUE)
+             })
+  }
+}
+.safe_install(c("readr"))
+suppressPackageStartupMessages(library(readr))
+
+## =============== 1) 路径 ===============
+csv_path <- "H:/photo data/鲁棒性测试/新断点/改变宽度/histogram_source_tau.csv"   # ← 你的 CSV
+out_png  <- "H:/photo data/鲁棒性测试/新断点/改变宽度/sssFig_hist_panels.png"     # ← 输出图
+
+## =============== 2) 读取 & 识别列 ===============
+df <- suppressMessages(readr::read_csv(csv_path, show_col_types = FALSE))
+stopifnot(nrow(df) > 0)
+
+.pick1 <- function(pat, nm = names(df)){
+  ix <- grep(paste(pat, collapse="|"), nm, ignore.case = TRUE)
+  if (length(ix)) ix[1] else NA_integer_
+}
+
+i_win   <- .pick1(c("^t[_\\.]?window$", "twindow", "^window$", "^tw$"))
+i_group <- .pick1(c("^period$", "^group$", "era", "decade", "years"))
+i_tau   <- .pick1(c("kendall", "tau", "^ar1[_\\.]?tau$", "^tau$"))
+i_p     <- .pick1(c("^p$", "pvalue", "p_value", "p\\.val", "p-?val", "prob"))
+
+if (any(is.na(c(i_win, i_group, i_tau)))) {
+  stop("CSV 至少需要三列：t.window / period / Kendall τ（列名可近似）。")
+}
+
+win   <- as.numeric(df[[i_win]])
+group <- as.character(df[[i_group]])
+tau   <- as.numeric(df[[i_tau]])
+
+# 如 CSV 里有 p 值，就仅保留 P<0.05 的样本（与参考图一致）
+if (!is.na(i_p)) {
+  pval <- as.numeric(df[[i_p]])
+  keep <- is.finite(pval) & pval < 0.05
+  if (any(keep, na.rm = TRUE)) {
+    win   <- win[keep]; group <- group[keep]; tau <- tau[keep]
+  }
+}
+
+# 标准化时期标签为两组
+lab_pre  <- "2000.2-2009.7"
+lab_post <- "2009.8-2023.12"
+group_std <- ifelse(grepl("2000|pre|before", group, ignore.case = TRUE), lab_pre, lab_post)
+
+# 仅保留 6 个窗口
+torder <- c(13, 19, 25, 31, 49, 73)
+ok <- win %in% torder & is.finite(tau)
+win <- win[ok]; group_std <- group_std[ok]; tau <- tau[ok]
+
+## =============== 3) 直方图设置 ===============
+brks   <- seq(-1, 1, by = 0.05)    # 柱宽 ~0.05
+x_lims <- c(-1, 1)
+
+# —— y 轴到 1500，并上下留空隙（你可以按需改三个数字）——
+y_max_target <- 1800
+y_pad_top    <- 100     # 顶部空白
+y_pad_bottom <- 30     # 0 以下的少量空白
+y_lims <- c(-y_pad_bottom, y_max_target + y_pad_top)
+y_ticks <- seq(0, y_max_target, by = 300)  # 0,300,...,1500
+
+## =============== 4) 颜色（按你色块） ===============
+fill_pre  <- grDevices::adjustcolor("#D9A26A", alpha.f = 0.8)  # 青绿（填充）
+bord_pre  <- "#000"                                          # 青绿（边框）
+fill_post <- grDevices::adjustcolor("#5CB1A7", alpha.f = 0.8)  # 土橙（填充）
+bord_post <- "#000"                                          # 土橙（边框）
+
+## =============== 5) 绘图 ===============
+dir.create(dirname(out_png), showWarnings = FALSE, recursive = TRUE)
+png(out_png, width = 2400, height = 1300, res = 300, pointsize = 8)
+
+op <- par(
+  mfrow = c(2, 3),
+  mar   = c(3.6, 3.8, 2.2, 1.8),
+  oma   = c(0.5, 0.5, 0, 0),
+  mgp   = c(1.8, 0.35, 0),
+  tcl   = -0.2,
+  xaxs  = "i", yaxs = "i",
+  lwd   = 1.1,
+  cex.axis = 0.85,
+  cex.lab  = 0.9
+)
+
+panel_letters <- c("c","d","e","f","g","h")
+
+for (i in seq_along(torder)) {
+  w <- torder[i]
+  x_pre  <- tau[win == w & group_std == lab_pre]
+  x_post <- tau[win == w & group_std == lab_post]
+  
+  h_pre  <- hist(x_pre,  breaks = brks, plot = FALSE)
+  h_post <- hist(x_post, breaks = brks, plot = FALSE)
+  
+  # 1) 改 plot() 这一行：把 xlab 设为空
+  plot(NA, xlim = x_lims, ylim = y_lims,
+       xlab = "", ylab = "", xaxt = "n", yaxt = "n", frame.plot = TRUE)
+  
+  # 2) 紧接着在 axis() 之后，加一行更大的 x 轴标题
+  mtext("AR(1) Kendall \u03C4 (P<0.05)", side = 1, line = 1.8, cex = 0.95, font = 1)
+  
+  # 坐标轴（每一张都画 y 轴）
+  axis(1, at = seq(-1, 1, by = 0.5), labels = sprintf("%.1f", seq(-1, 1, by = 0.5)),
+       lwd = 0.9, lwd.ticks = 0.9, cex.axis = 0.9)
+  axis(2, at = y_ticks, labels = y_ticks, las = 1,
+       lwd = 0.9, lwd.ticks = 0.9, cex.axis = 0.9)
+  mtext("Frequency", side = 2, line = 2.4, cex = 0.9)
+  
+  # x=0 虚线
+  abline(v = 0, lty = 2, lwd = 1.0, col = "grey35")
+  
+  # 两组直方图（先画 pre 再画 post）
+  rect(h_pre$mids  - 0.5*diff(h_pre$breaks)[1], 0,
+       h_pre$mids  + 0.5*diff(h_pre$breaks)[1], h_pre$counts,
+       col = fill_pre,  border = bord_pre,  lwd = 0.9)
+  
+  rect(h_post$mids - 0.5*diff(h_post$breaks)[1], 0,
+       h_post$mids + 0.5*diff(h_post$breaks)[1], h_post$counts,
+       col = fill_post, border = bord_post, lwd = 0.9)
+  
+  # 面板标题 & 角标
+  mtext(paste0("t.window=", w), side = 3, line = 0.6, cex = 0.9, font = 2)
+  mtext(panel_letters[i], side = 3, adj = 0.02, line = 0.6, font = 2)
+  
+  # 图例（右上）
+  legend("topright", bty = "n", inset = c(0.01, 0.01),
+         legend = c(lab_pre, lab_post),
+         fill   = c(fill_pre, fill_post),
+         border = c(bord_pre, bord_post),
+         cex = 0.8, x.intersp = 0.5, y.intersp = 0.9)
+}
+
+par(op); dev.off()
+cat("Saved figure:", out_png, "\n")
+
