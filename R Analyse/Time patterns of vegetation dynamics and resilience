@@ -1,0 +1,1829 @@
+
+# ============================================================
+# Fig.2  kNDVI and AR(1): Six-panel figure
+# Final breakpoint: July 2009
+# Period 1: 2000.02 - 2009.07
+# Period 2: 2009.08 - 2023.12
+# Original code + four CSV exports
+# ============================================================
+
+
+# ============================================================
+# 0. 环境和依赖包
+# ============================================================
+
+rm(list = ls())
+gc()
+
+options(repos = c(CRAN = "https://cloud.r-project.org"))
+
+need <- c(
+  "terra", "data.table", "Kendall",
+  "ggplot2", "cowplot", "scales", "grid"
+)
+
+miss <- need[!need %in% rownames(installed.packages())]
+
+if (length(miss) > 0) {
+  install.packages(miss, dependencies = TRUE)
+}
+
+suppressPackageStartupMessages({
+  library(terra)
+  library(data.table)
+  library(Kendall)
+  library(ggplot2)
+  library(cowplot)
+  library(scales)
+  library(grid)
+})
+
+
+# ============================================================
+# 1. 路径和时间设置
+# ============================================================
+
+dir_kndvi <- "H:/photo data/滑动窗口/kndvi/mean"
+
+dir_ar1 <- "H:/photo data/STL.AR(1)时间序列/AR1_win60_t19"
+
+dir_fig <- "H:/photo data/Fig2_6panel_break_200907"
+
+if (!dir.exists(dir_fig)) {
+  dir.create(dir_fig, recursive = TRUE)
+}
+
+# CSV输出文件夹
+dir_csv <- file.path(dir_fig, "csv")
+
+if (!dir.exists(dir_csv)) {
+  dir.create(dir_csv, recursive = TRUE)
+}
+
+# 总时间范围
+start_date <- as.Date("2000-02-01")
+end_date   <- as.Date("2023-12-01")
+
+# 最终确定的断点
+break1_date <- as.Date("2009-07-01")
+break2_date <- as.Date("2009-08-01")
+
+# 时间序列图起始时间
+plot_start_date <- as.Date("2003-01-01")
+
+
+# ============================================================
+# 2. 检查输入文件
+# ============================================================
+
+if (!dir.exists(dir_kndvi)) {
+  stop("kNDVI 文件夹不存在，请检查 H 盘路径！")
+}
+
+if (!dir.exists(dir_ar1)) {
+  stop("AR(1) 文件夹不存在，请检查 AR1 路径！")
+}
+
+get_ym <- function(fn) {
+  
+  bfn <- basename(fn)
+  
+  m <- regexpr("[0-9]{6}", bfn)
+  
+  if (m == -1) {
+    stop(paste("文件名中找不到六位年月：", bfn))
+  }
+  
+  substr(bfn, m, m + 5)
+}
+
+files_k <- list.files(
+  dir_kndvi,
+  pattern = "\\.tif$",
+  full.names = TRUE,
+  ignore.case = TRUE
+)
+
+files_a <- list.files(
+  dir_ar1,
+  pattern = "\\.tif$",
+  full.names = TRUE,
+  ignore.case = TRUE
+)
+
+if (length(files_k) == 0) {
+  stop("kNDVI 文件夹中没有 tif 文件！")
+}
+
+if (length(files_a) == 0) {
+  stop("AR(1) 文件夹中没有 tif 文件！")
+}
+
+ym_k <- sapply(files_k, get_ym)
+ym_a <- sapply(files_a, get_ym)
+
+if (anyDuplicated(ym_k)) {
+  stop("kNDVI 文件夹存在重复年月文件，请检查文件名！")
+}
+
+if (anyDuplicated(ym_a)) {
+  stop("AR(1) 文件夹存在重复年月文件，请检查文件名！")
+}
+
+# 按共同年月进行匹配
+ym_common <- sort(intersect(ym_k, ym_a))
+
+if (length(ym_common) == 0) {
+  stop("kNDVI 与 AR(1) 没有共同年月！")
+}
+
+files_k <- files_k[match(ym_common, ym_k)]
+files_a <- files_a[match(ym_common, ym_a)]
+
+cat("\n共同月份数量：", length(ym_common), "\n")
+cat("起始月份：", min(ym_common), "\n")
+cat("结束月份：", max(ym_common), "\n")
+
+# 读取栅格
+cat("\n正在读取 kNDVI 和 AR(1) 栅格...\n")
+
+r_k_all <- rast(files_k)
+r_a_all <- rast(files_a)
+
+# 检查空间几何是否一致
+if (!compareGeom(
+  r_k_all[[1]],
+  r_a_all[[1]],
+  stopOnError = FALSE
+)) {
+  stop("kNDVI 与 AR(1) 的空间范围、分辨率或坐标系不一致！")
+}
+
+# 时间序列
+time_all <- as.Date(
+  paste0(
+    substr(ym_common, 1, 4), "-",
+    substr(ym_common, 5, 6), "-01"
+  )
+)
+
+year_all <- as.integer(substr(ym_common, 1, 4))
+
+
+# ============================================================
+# 3. 按新断点划分三个时段
+# ============================================================
+
+idx_full <- which(
+  time_all >= start_date &
+    time_all <= end_date
+)
+
+idx_1 <- which(
+  time_all >= start_date &
+    time_all <= break1_date
+)
+
+idx_2 <- which(
+  time_all >= break2_date &
+    time_all <= end_date
+)
+
+if (
+  length(idx_full) == 0 ||
+  length(idx_1) == 0 ||
+  length(idx_2) == 0
+) {
+  stop("时间段划分失败，请检查栅格年月！")
+}
+
+# 全时段
+r_k_full <- r_k_all[[idx_full]]
+r_a_full <- r_a_all[[idx_full]]
+
+time_full <- time_all[idx_full]
+year_full <- year_all[idx_full]
+
+# 第一阶段
+r_k_1 <- r_k_all[[idx_1]]
+r_a_1 <- r_a_all[[idx_1]]
+
+# 第二阶段
+r_k_2 <- r_k_all[[idx_2]]
+r_a_2 <- r_a_all[[idx_2]]
+
+cat("\n========== 新断点时间划分 ==========\n")
+
+cat(
+  "全时段：",
+  min(time_full), "至", max(time_full),
+  "；月份数：", length(idx_full), "\n"
+)
+
+cat(
+  "第一阶段：",
+  min(time_all[idx_1]), "至", max(time_all[idx_1]),
+  "；月份数：", length(idx_1), "\n"
+)
+
+cat(
+  "第二阶段：",
+  min(time_all[idx_2]), "至", max(time_all[idx_2]),
+  "；月份数：", length(idx_2), "\n"
+)
+
+
+# ============================================================
+# 4. 计算区域平均值和 95% CI
+# ============================================================
+
+get_mean_ci <- function(r) {
+  
+  m <- as.numeric(
+    global(r, "mean", na.rm = TRUE)[, 1]
+  )
+  
+  sd <- as.numeric(
+    global(r, "sd", na.rm = TRUE)[, 1]
+  )
+  
+  n <- as.numeric(
+    global(!is.na(r), "sum", na.rm = TRUE)[, 1]
+  )
+  
+  se <- sd / sqrt(n)
+  
+  data.frame(
+    mean = m,
+    lower = m - 1.96 * se,
+    upper = m + 1.96 * se
+  )
+}
+
+cat("\n正在计算区域平均时间序列...\n")
+
+stat_k <- get_mean_ci(r_k_full)
+stat_a <- get_mean_ci(r_a_full)
+
+df_ts_full <- data.table(
+  date = time_full,
+  year = year_full,
+  
+  k_mean = stat_k$mean,
+  k_lo = stat_k$lower,
+  k_hi = stat_k$upper,
+  
+  a_mean = stat_a$mean,
+  a_lo = stat_a$lower,
+  a_hi = stat_a$upper
+)
+
+df_ts_a <- df_ts_full[
+  date >= plot_start_date &
+    date <= end_date
+]
+
+# 保存区域平均时间序列数据
+fwrite(
+  df_ts_full,
+  file.path(dir_fig, "Regional_mean_timeseries.csv")
+)
+
+
+# ============================================================
+# 5. Kendall τ 栅格计算
+# ============================================================
+
+kendall_rast <- function(r, alpha = 0.05) {
+  
+  tt <- seq_len(nlyr(r))
+  
+  app(
+    r,
+    fun = function(v) {
+      
+      ok <- is.finite(v)
+      
+      if (sum(ok) < 3) {
+        return(NA_real_)
+      }
+      
+      kk <- Kendall(
+        tt[ok],
+        v[ok]
+      )
+      
+      if (
+        !is.finite(kk$sl[1]) ||
+        kk$sl[1] > alpha
+      ) {
+        return(NA_real_)
+      }
+      
+      kk$tau[1]
+    }
+  )
+}
+
+cat("\n========== 开始计算 Kendall τ ==========\n")
+
+cat("\n1. 全时段 kNDVI...\n")
+k_tau_full <- kendall_rast(r_k_full)
+
+cat("\n2. 全时段 AR(1)...\n")
+a_tau_full <- kendall_rast(r_a_full)
+
+cat("\n3. 第一阶段 kNDVI...\n")
+k_tau_1 <- kendall_rast(r_k_1)
+
+cat("\n4. 第一阶段 AR(1)...\n")
+a_tau_1 <- kendall_rast(r_a_1)
+
+cat("\n5. 第二阶段 kNDVI...\n")
+k_tau_2 <- kendall_rast(r_k_2)
+
+cat("\n6. 第二阶段 AR(1)...\n")
+a_tau_2 <- kendall_rast(r_a_2)
+
+cat("\nKendall τ 六个栅格计算完成！\n")
+
+
+# ============================================================
+# 6. 提取 Kendall τ 数值
+# ============================================================
+
+get_vals <- function(r) {
+  
+  as.numeric(
+    values(r, mat = FALSE, na.rm = TRUE)
+  )
+}
+
+v_k_full <- get_vals(k_tau_full)
+v_a_full <- get_vals(a_tau_full)
+
+v_k1 <- get_vals(k_tau_1)
+v_a1 <- get_vals(a_tau_1)
+
+v_k2 <- get_vals(k_tau_2)
+v_a2 <- get_vals(a_tau_2)
+
+
+# ============================================================
+# 6.1 导出四个CSV文件
+# ============================================================
+
+period_lab1 <- "2000-02_to_2009-07"
+period_lab2 <- "2009-08_to_2023-12"
+
+# 1. kNDVI显著像元Tau值
+kNDVI_tau_sig_BP <- rbindlist(list(
+  
+  data.table(
+    Period = period_lab1,
+    Tau = v_k1
+  ),
+  
+  data.table(
+    Period = period_lab2,
+    Tau = v_k2
+  )
+  
+))
+
+fwrite(
+  kNDVI_tau_sig_BP,
+  file.path(dir_csv, "kNDVI_tau_sig_BP.csv")
+)
+
+
+# 2. AR(1)显著像元Tau值
+AR1_tau_sig_BP <- rbindlist(list(
+  
+  data.table(
+    Period = period_lab1,
+    Tau = v_a1
+  ),
+  
+  data.table(
+    Period = period_lab2,
+    Tau = v_a2
+  )
+  
+))
+
+fwrite(
+  AR1_tau_sig_BP,
+  file.path(dir_csv, "AR1_tau_sig_BP.csv")
+)
+
+
+# 3. 计算负向和正向趋势比例
+get_neg_pos_summary <- function(v, period_name) {
+  
+  v <- v[is.finite(v)]
+  
+  n <- length(v)
+  
+  if (n == 0) {
+    return(data.table(
+      Period = period_name,
+      Significant_pixels = 0,
+      Negative_pixels = 0,
+      Positive_pixels = 0,
+      Negative_percent = NA_real_,
+      Positive_percent = NA_real_
+    ))
+  }
+  
+  data.table(
+    Period = period_name,
+    Significant_pixels = n,
+    Negative_pixels = sum(v < 0),
+    Positive_pixels = sum(v > 0),
+    Negative_percent = sum(v < 0) / n * 100,
+    Positive_percent = sum(v > 0) / n * 100
+  )
+}
+
+
+# 4. kNDVI褐化和绿化比例
+kNDVI_neg_pos_percent_BP <- rbindlist(list(
+  
+  get_neg_pos_summary(v_k1, period_lab1),
+  get_neg_pos_summary(v_k2, period_lab2)
+  
+))
+
+fwrite(
+  kNDVI_neg_pos_percent_BP,
+  file.path(dir_csv, "kNDVI_neg_pos_percent_BP.csv")
+)
+
+
+# 5. AR(1)韧性增强和下降比例
+AR1_neg_pos_percent_BP <- rbindlist(list(
+  
+  get_neg_pos_summary(v_a1, period_lab1),
+  get_neg_pos_summary(v_a2, period_lab2)
+  
+))
+
+fwrite(
+  AR1_neg_pos_percent_BP,
+  file.path(dir_csv, "AR1_neg_pos_percent_BP.csv")
+)
+
+
+cat("\n四个CSV文件已导出：\n")
+print(list.files(dir_csv, full.names = TRUE))
+
+
+# 配对提取，确保两个指标来自相同空间像元
+get_pair_vals <- function(rk, ra) {
+  
+  st <- c(rk, ra)
+  
+  names(st) <- c("k_tau", "a_tau")
+  
+  vv <- values(st, mat = TRUE)
+  
+  vv <- vv[complete.cases(vv), , drop = FALSE]
+  
+  out <- as.data.table(vv)
+  
+  setnames(
+    out,
+    c("k_tau", "a_tau")
+  )
+  
+  out
+}
+
+df_full_pair <- get_pair_vals(
+  k_tau_full,
+  a_tau_full
+)
+
+df_1_pair <- get_pair_vals(
+  k_tau_1,
+  a_tau_1
+)
+
+df_2_pair <- get_pair_vals(
+  k_tau_2,
+  a_tau_2
+)
+
+cat("\n========== Kendall τ 有效像元数量 ==========\n")
+
+cat("全时段：", nrow(df_full_pair), "\n")
+cat("第一阶段：", nrow(df_1_pair), "\n")
+cat("第二阶段：", nrow(df_2_pair), "\n")
+
+# 保存趋势数据
+fwrite(
+  df_full_pair,
+  file.path(dir_fig, "Kendall_full.csv")
+)
+
+fwrite(
+  df_1_pair,
+  file.path(dir_fig, "Kendall_period1.csv")
+)
+
+fwrite(
+  df_2_pair,
+  file.path(dir_fig, "Kendall_period2.csv")
+)
+
+
+# ============================================================
+# 7. 主题和颜色
+# ============================================================
+
+theme_fig <- function() {
+  
+  theme_bw(base_size = 8) +
+    
+    theme(
+      text = element_text(family = "sans"),
+      
+      panel.grid = element_blank(),
+      
+      panel.border = element_rect(
+        colour = "black",
+        linewidth = 0.5
+      ),
+      
+      axis.title = element_text(
+        size = 8,
+        face = "bold"
+      ),
+      
+      axis.text = element_text(
+        size = 7,
+        face = "bold"
+      ),
+      
+      axis.ticks = element_line(
+        colour = "black",
+        linewidth = 0.4
+      ),
+      
+      legend.title = element_text(
+        size = 8,
+        face = "bold"
+      ),
+      
+      legend.text = element_text(
+        size = 7,
+        face = "bold"
+      ),
+      
+      legend.key.size = unit(0.5, "lines"),
+      
+      legend.spacing.x = unit(0.3, "lines"),
+      
+      legend.spacing.y = unit(0.3, "lines"),
+      
+      legend.background = element_rect(
+        fill = NA,
+        colour = NA
+      ),
+      
+      legend.key = element_rect(
+        fill = NA,
+        colour = NA
+      ),
+      
+      plot.title = element_text(
+        size = 9,
+        face = "bold",
+        hjust = 0.5
+      ),
+      
+      plot.margin = margin(3, 3, 3, 3),
+      
+      strip.background = element_rect(
+        fill = "white",
+        colour = "black"
+      ),
+      
+      strip.text = element_text(
+        size = 8,
+        face = "bold"
+      )
+    )
+}
+
+
+theme_fig_a <- function() {
+  
+  theme_bw(base_size = 8) +
+    
+    theme(
+      text = element_text(family = "sans"),
+      
+      panel.grid = element_blank(),
+      
+      panel.border = element_rect(
+        colour = "black",
+        linewidth = 0.5
+      ),
+      
+      axis.title = element_text(
+        size = 8,
+        face = "bold"
+      ),
+      
+      axis.text = element_text(
+        size = 7,
+        face = "bold"
+      ),
+      
+      axis.ticks = element_line(
+        colour = "black",
+        linewidth = 0.4
+      ),
+      
+      legend.position = "none",
+      
+      plot.margin = margin(3, 3, 3, 3)
+    )
+}
+
+
+col_k_line <- "#679B41"
+col_k_ribb <- "#C8D8C6"
+
+col_a_line <- "#FFBD00"
+col_a_ribb <- "#EFDEB5"
+
+col_hist_1 <- "#FAB19A"
+col_hist_2 <- "#509ABD"
+
+col_density_low <- "#EDF8FA"
+col_density_high <- "#005622"
+
+
+# ============================================================
+# 8. 图 a：全时段时间序列
+# ============================================================
+
+ci_scale <- 1
+
+df_ts_full[, `:=`(
+  
+  k_lo_vis =
+    k_mean - (k_mean - k_lo) * ci_scale,
+  
+  k_hi_vis =
+    k_mean + (k_hi - k_mean) * ci_scale,
+  
+  a_lo_vis =
+    a_mean - (a_mean - a_lo) * ci_scale,
+  
+  a_hi_vis =
+    a_mean + (a_hi - a_mean) * ci_scale
+  
+)]
+
+# 双轴线性映射
+range_k <- range(
+  df_ts_full$k_mean,
+  na.rm = TRUE
+)
+
+range_a <- range(
+  df_ts_full$a_mean,
+  na.rm = TRUE
+)
+
+if (
+  diff(range_k) == 0 ||
+  diff(range_a) == 0
+) {
+  stop("时间序列范围为零，无法进行双轴映射！")
+}
+
+scale_forward <- function(x) {
+  
+  (x - range_a[1]) /
+    diff(range_a) *
+    diff(range_k) +
+    range_k[1]
+}
+
+scale_inverse <- function(x) {
+  
+  (x - range_k[1]) /
+    diff(range_k) *
+    diff(range_a) +
+    range_a[1]
+}
+
+df_ts_full[, `:=`(
+  
+  a_scaled = scale_forward(a_mean),
+  
+  a_lo_s_vis = scale_forward(a_lo_vis),
+  
+  a_hi_s_vis = scale_forward(a_hi_vis)
+  
+)]
+
+# 时间序列图从 2005 年开始
+plot_start_a <- as.Date("2005-01-01")
+
+df_ts_a <- df_ts_full[
+  date >= plot_start_a &
+    date <= end_date
+]
+
+# 断点前后背景色
+bg1 <- "#BFD8E8"
+bg2 <- "#E6EEF5"
+
+rect_df <- data.frame(
+  
+  xmin = c(
+    plot_start_a,
+    break2_date
+  ),
+  
+  xmax = c(
+    break1_date,
+    end_date
+  ),
+  
+  ymin = -Inf,
+  
+  ymax = Inf,
+  
+  fill = c(
+    bg1,
+    bg2
+  )
+)
+
+# 保留原图坐标轴
+left_breaks <- c(0.22, 0.25)
+
+right_breaks <- c(0.22, 0.26, 0.30)
+
+y_limits <- c(0.218, 0.26)
+
+line_width_k <- 0.5
+line_width_a <- 0.5
+
+p_a <- ggplot(
+  df_ts_a,
+  aes(x = date)
+) +
+  
+  geom_rect(
+    data = rect_df,
+    
+    aes(
+      xmin = xmin,
+      xmax = xmax,
+      ymin = ymin,
+      ymax = ymax,
+      fill = fill
+    ),
+    
+    inherit.aes = FALSE,
+    
+    alpha = 1
+  ) +
+  
+  scale_fill_identity() +
+  
+  geom_ribbon(
+    aes(
+      ymin = k_lo_vis,
+      ymax = k_hi_vis
+    ),
+    
+    fill = col_k_ribb,
+    alpha = 1
+  ) +
+  
+  geom_line(
+    aes(y = k_mean),
+    
+    colour = col_k_line,
+    
+    linewidth = line_width_k
+  ) +
+  
+  geom_ribbon(
+    aes(
+      ymin = a_lo_s_vis,
+      ymax = a_hi_s_vis
+    ),
+    
+    fill = col_a_ribb,
+    alpha = 1
+  ) +
+  
+  geom_line(
+    aes(y = a_scaled),
+    
+    colour = col_a_line,
+    
+    linewidth = line_width_a
+  ) +
+  
+  scale_y_continuous(
+    
+    name = "Mean kNDVI",
+    
+    breaks = left_breaks,
+    
+    limits = y_limits,
+    
+    sec.axis = sec_axis(
+      
+      ~ scale_inverse(.),
+      
+      name = "Mean AR(1)",
+      
+      breaks = right_breaks
+    )
+  ) +
+  
+  scale_x_date(
+    
+    name = "Time",
+    
+    breaks = as.Date(c(
+      "2005-01-01",
+      "2010-01-01",
+      "2015-01-01",
+      "2020-01-01"
+    )),
+    
+    labels = c(
+      "2005",
+      "2010",
+      "2015",
+      "2020"
+    ),
+    
+    limits = c(
+      plot_start_a,
+      end_date
+    )
+  ) +
+  
+  theme_fig_a() +
+  
+  theme(
+    
+    axis.text.y.right = element_blank(),
+    
+    axis.ticks.y.right = element_blank(),
+    
+    axis.title.y.right = element_blank()
+  )
+
+cat("\n图 a 完成！\n")
+
+
+# ============================================================
+# 9. 图 b / 图 c：两个阶段的 Kendall τ 直方图
+# ============================================================
+
+period_lab1 <- "2000–2009.07"
+
+period_lab2 <- "2009.08–2023"
+
+df_hist_k <- rbind(
+  
+  data.table(
+    tau = v_k1,
+    period = period_lab1
+  ),
+  
+  data.table(
+    tau = v_k2,
+    period = period_lab2
+  )
+)
+
+df_hist_a <- rbind(
+  
+  data.table(
+    tau = v_a1,
+    period = period_lab1
+  ),
+  
+  data.table(
+    tau = v_a2,
+    period = period_lab2
+  )
+)
+
+perc_sign <- function(v) {
+  
+  v <- v[is.finite(v)]
+  
+  n <- length(v)
+  
+  if (n == 0) {
+    return(c(neg = NA, pos = NA))
+  }
+  
+  c(
+    
+    neg = sum(v < 0) / n * 100,
+    
+    pos = sum(v > 0) / n * 100
+  )
+}
+
+pk1 <- perc_sign(v_k1)
+pk2 <- perc_sign(v_k2)
+
+pa1 <- perc_sign(v_a1)
+pa2 <- perc_sign(v_a2)
+
+breaks_hist <- seq(
+  -1, 1,
+  by = 0.05
+)
+
+hist_k1 <- hist(
+  v_k1[is.finite(v_k1)],
+  breaks = breaks_hist,
+  plot = FALSE
+)
+
+hist_k2 <- hist(
+  v_k2[is.finite(v_k2)],
+  breaks = breaks_hist,
+  plot = FALSE
+)
+
+ymax_k <- max(
+  c(hist_k1$counts, hist_k2$counts)
+)
+
+ymid_k <- ymax_k * 0.68
+
+ystep_k <- ymax_k * 0.13
+
+
+hist_a1 <- hist(
+  v_a1[is.finite(v_a1)],
+  breaks = breaks_hist,
+  plot = FALSE
+)
+
+hist_a2 <- hist(
+  v_a2[is.finite(v_a2)],
+  breaks = breaks_hist,
+  plot = FALSE
+)
+
+ymax_a <- max(
+  c(hist_a1$counts, hist_a2$counts)
+)
+
+ymid_a <- ymax_a * 0.7
+
+ystep_a <- ymax_a * 0.14
+
+
+# ----------------------------
+# 图 b：kNDVI
+# ----------------------------
+
+p_b <- ggplot(
+  df_hist_k,
+  aes(
+    x = tau,
+    fill = period
+  )
+) +
+  
+  geom_histogram(
+    position = "identity",
+    
+    bins = length(breaks_hist) - 1,
+    
+    alpha = 0.7,
+    
+    colour = "black",
+    
+    size = 0.15
+  ) +
+  
+  scale_fill_manual(
+    values = c(
+      col_hist_1,
+      col_hist_2
+    ),
+    
+    name = NULL
+  ) +
+  
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed"
+  ) +
+  
+  labs(
+    
+    x = "kNDVI Kendall τ (P < 0.05)",
+    
+    y = "Frequency (×1000)"
+  ) +
+  
+  annotate(
+    "text",
+    x = -0.25,
+    y = ymid_k + ystep_k,
+    label = "Browning",
+    hjust = 0.68,
+    vjust = 0.5,
+    size = 2.6,
+    fontface = "bold"
+  ) +
+  
+  annotate(
+    "text",
+    x = -0.25,
+    y = ymid_k,
+    label = sprintf("%.2f%%", pk1["neg"]),
+    hjust = 0.68,
+    vjust = 0.5,
+    size = 2.5,
+    fontface = "bold",
+    colour = col_hist_1
+  ) +
+  
+  annotate(
+    "text",
+    x = -0.25,
+    y = ymid_k - ystep_k,
+    label = sprintf("%.2f%%", pk2["neg"]),
+    hjust = 0.68,
+    vjust = 0.5,
+    size = 2.5,
+    fontface = "bold",
+    colour = col_hist_2
+  ) +
+  
+  annotate(
+    "text",
+    x = 0.3,
+    y = ymid_k + ystep_k,
+    label = "Greening",
+    hjust = 0.68,
+    vjust = 0.5,
+    size = 2.6,
+    fontface = "bold"
+  ) +
+  
+  annotate(
+    "text",
+    x = 0.3,
+    y = ymid_k,
+    label = sprintf("%.2f%%", pk1["pos"]),
+    hjust = 0.68,
+    vjust = 0.5,
+    size = 2.5,
+    fontface = "bold",
+    colour = col_hist_1
+  ) +
+  
+  annotate(
+    "text",
+    x = 0.3,
+    y = ymid_k - ystep_k,
+    label = sprintf("%.2f%%", pk2["pos"]),
+    hjust = 0.68,
+    vjust = 0.5,
+    size = 2.5,
+    fontface = "bold",
+    colour = col_hist_2
+  ) +
+  
+  theme_fig() +
+  
+  theme(
+    legend.position = c(0.2, 0.92)
+  )
+
+
+# ----------------------------
+# 图 c：AR(1)
+# ----------------------------
+
+p_c <- ggplot(
+  df_hist_a,
+  aes(
+    x = tau,
+    fill = period
+  )
+) +
+  
+  geom_histogram(
+    position = "identity",
+    
+    bins = length(breaks_hist) - 1,
+    
+    alpha = 0.7,
+    
+    colour = "black",
+    
+    size = 0.15
+  ) +
+  
+  scale_fill_manual(
+    values = c(
+      col_hist_1,
+      col_hist_2
+    ),
+    
+    name = NULL
+  ) +
+  
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed"
+  ) +
+  
+  labs(
+    
+    x = "AR(1) Kendall τ (P < 0.05)",
+    
+    y = "Frequency (×1000)"
+  ) +
+  
+  annotate(
+    "text",
+    x = 0.9,
+    y = ymid_a + ystep_a,
+    label = "Resilience\u2191",
+    hjust = 0.9,
+    vjust = 0.5,
+    size = 2.6,
+    fontface = "bold"
+  ) +
+  
+  annotate(
+    "text",
+    x = 0.9,
+    y = ymid_a,
+    label = sprintf("%.2f%%", pa1["pos"]),
+    hjust = 0.9,
+    vjust = 0.5,
+    size = 2.5,
+    fontface = "bold",
+    colour = col_hist_1
+  ) +
+  
+  annotate(
+    "text",
+    x = 0.9,
+    y = ymid_a - ystep_a,
+    label = sprintf("%.2f%%", pa2["pos"]),
+    hjust = 0.9,
+    vjust = 0.5,
+    size = 2.5,
+    fontface = "bold",
+    colour = col_hist_2
+  ) +
+  
+  theme_fig() +
+  
+  theme(
+    legend.position = c(0.2, 0.93)
+  )
+
+cat("\n图 b、图 c 完成！\n")
+
+
+# ============================================================
+# 10. 图 d / e / f：kNDVI 与 AR(1) 联合分布
+# ============================================================
+
+make_df_q <- function(df_pair) {
+  
+  df <- copy(df_pair)
+  
+  df <- df[
+    is.finite(k_tau) &
+      is.finite(a_tau)
+  ]
+  
+  df[, quadrant := fifelse(
+    
+    k_tau >= 0 & a_tau >= 0,
+    "Q1",
+    
+    fifelse(
+      
+      k_tau < 0 & a_tau >= 0,
+      "Q2",
+      
+      fifelse(
+        
+        k_tau < 0 & a_tau < 0,
+        "Q3",
+        
+        "Q4"
+      )
+    )
+  )]
+  
+  df
+}
+
+df_full <- make_df_q(df_full_pair)
+
+df_1 <- make_df_q(df_1_pair)
+
+df_2 <- make_df_q(df_2_pair)
+
+
+quad_perc <- function(df) {
+  
+  out <- df[, .N, by = quadrant]
+  
+  out[, perc := N / sum(N) * 100]
+  
+  out
+}
+
+
+pos_label <- data.table(
+  
+  quadrant = c(
+    "Q1", "Q2", "Q3", "Q4"
+  ),
+  
+  x = c(
+    0.75, -0.75, -0.75, 0.75
+  ),
+  
+  y = c(
+    0.75, 0.75, -0.75, -0.75
+  )
+)
+
+
+add_quad_labels <- function(p, df) {
+  
+  pdat <- merge(
+    quad_perc(df),
+    pos_label,
+    by = "quadrant",
+    all.y = TRUE
+  )
+  
+  pdat[
+    is.na(perc),
+    perc := 0
+  ]
+  
+  p +
+    
+    geom_text(
+      
+      data = pdat,
+      
+      aes(
+        x = x,
+        y = y,
+        label = sprintf("%.2f%%", perc)
+      ),
+      
+      size = 2.7,
+      
+      fontface = "bold"
+    )
+}
+
+
+make_density_plot <- function(df, lims, brks) {
+  
+  ggplot(
+    df,
+    aes(
+      x = k_tau,
+      y = a_tau
+    )
+  ) +
+    
+    stat_density_2d(
+      
+      aes(
+        fill = after_stat(density)
+      ),
+      
+      geom = "raster",
+      
+      contour = FALSE,
+      
+      n = 200
+    ) +
+    
+    scale_fill_gradient(
+      
+      name = "density",
+      
+      low = col_density_low,
+      
+      high = col_density_high,
+      
+      limits = lims,
+      
+      breaks = brks,
+      
+      oob = scales::squish
+    ) +
+    
+    geom_hline(
+      yintercept = 0,
+      linetype = "dashed"
+    ) +
+    
+    geom_vline(
+      xintercept = 0,
+      linetype = "dashed"
+    ) +
+    
+    scale_x_continuous(
+      
+      limits = c(-1, 1),
+      
+      breaks = seq(-1, 1, 0.5),
+      
+      expand = expansion(mult = 0.05)
+    ) +
+    
+    scale_y_continuous(
+      
+      limits = c(-1, 1),
+      
+      breaks = seq(-1, 1, 0.5),
+      
+      expand = expansion(mult = 0.05)
+    ) +
+    
+    labs(
+      
+      x = "kNDVI Kendall τ (P < 0.05)",
+      
+      y = "AR(1) Kendall τ (P < 0.05)"
+    ) +
+    
+    theme_fig() +
+    
+    theme(
+      
+      legend.position = c(0.35, 0.75),
+      
+      legend.direction = "vertical"
+    )
+}
+
+
+# 图 d：全时段
+p_d <- add_quad_labels(
+  
+  make_density_plot(
+    df_full,
+    c(0, 6),
+    c(2, 4, 6)
+  ),
+  
+  df_full
+)
+
+
+# 图 e：第一阶段
+p_e <- add_quad_labels(
+  
+  make_density_plot(
+    df_1,
+    c(0, 3),
+    c(1, 2, 3)
+  ),
+  
+  df_1
+)
+
+
+# 图 f：第二阶段
+p_f <- add_quad_labels(
+  
+  make_density_plot(
+    df_2,
+    c(0, 4),
+    c(1, 2, 3, 4)
+  ),
+  
+  df_2
+)
+
+cat("\n图 d、图 e、图 f 完成！\n")
+
+
+# ============================================================
+# 11. 六联图组合
+# ============================================================
+
+p_a_lab <- ggdraw() +
+  
+  draw_plot(p_a) +
+  
+  draw_label(
+    "a",
+    x = 0.02,
+    y = 0.9,
+    hjust = 0,
+    vjust = 1,
+    fontface = "bold",
+    size = 10
+  )
+
+
+p_b_lab <- ggdraw() +
+  
+  draw_plot(p_b) +
+  
+  draw_label(
+    "b",
+    x = 0.02,
+    y = 0.9,
+    hjust = 0,
+    vjust = 1,
+    fontface = "bold",
+    size = 10
+  )
+
+
+p_c_lab <- ggdraw() +
+  
+  draw_plot(p_c) +
+  
+  draw_label(
+    "c",
+    x = 0.02,
+    y = 0.9,
+    hjust = 0,
+    vjust = 1,
+    fontface = "bold",
+    size = 10
+  )
+
+
+p_d_lab <- ggdraw() +
+  
+  draw_plot(p_d) +
+  
+  draw_label(
+    "d",
+    x = 0.02,
+    y = 1.02,
+    hjust = 0,
+    vjust = 1,
+    fontface = "bold",
+    size = 10
+  )
+
+
+p_e_lab <- ggdraw() +
+  
+  draw_plot(p_e) +
+  
+  draw_label(
+    "e",
+    x = 0.02,
+    y = 1.02,
+    hjust = 0,
+    vjust = 1,
+    fontface = "bold",
+    size = 10
+  )
+
+
+p_f_lab <- ggdraw() +
+  
+  draw_plot(p_f) +
+  
+  draw_label(
+    "f",
+    x = 0.02,
+    y = 1.02,
+    hjust = 0,
+    vjust = 1,
+    fontface = "bold",
+    size = 10
+  )
+
+
+# 第一排
+top_row <- plot_grid(
+  
+  p_a_lab,
+  p_b_lab,
+  p_c_lab,
+  
+  nrow = 1,
+  
+  align = "hv",
+  
+  rel_widths = c(1, 1, 1)
+)
+
+
+# 第二排
+bot_row <- plot_grid(
+  
+  p_d_lab,
+  p_e_lab,
+  p_f_lab,
+  
+  nrow = 1,
+  
+  align = "hv",
+  
+  rel_widths = c(1, 1, 1)
+)
+
+
+# 六联图
+p_all <- plot_grid(
+  
+  top_row,
+  bot_row,
+  
+  ncol = 1,
+  
+  rel_heights = c(1, 1)
+)
+
+
+# ============================================================
+# 12. 输出六联图和单图
+# ============================================================
+
+cat("\n========== 开始保存图件 ==========\n")
+
+
+# 六联图
+ggsave(
+  
+  file.path(
+    dir_fig,
+    "Fig_kNDVI_AR1_6panel_200907.png"
+  ),
+  
+  p_all,
+  
+  width = 8.5,
+  
+  height = 5,
+  
+  dpi = 900,
+  
+  bg = "white"
+)
+
+
+# 单独图 a
+ggsave(
+  
+  file.path(
+    dir_fig,
+    "Fig_a_timeseries_200907.png"
+  ),
+  
+  p_a,
+  
+  width = 3.0,
+  
+  height = 2.5,
+  
+  dpi = 600,
+  
+  bg = "white"
+)
+
+
+# 单独图 b
+ggsave(
+  
+  file.path(
+    dir_fig,
+    "Fig_b_hist_kNDVI_200907.png"
+  ),
+  
+  p_b,
+  
+  width = 3.0,
+  
+  height = 2.5,
+  
+  dpi = 600,
+  
+  bg = "white"
+)
+
+
+# 单独图 c
+ggsave(
+  
+  file.path(
+    dir_fig,
+    "Fig_c_hist_AR1_200907.png"
+  ),
+  
+  p_c,
+  
+  width = 3.0,
+  
+  height = 2.5,
+  
+  dpi = 600,
+  
+  bg = "white"
+)
+
+
+# 单独图 d
+ggsave(
+  
+  file.path(
+    dir_fig,
+    "Fig_d_joint_full_200907.png"
+  ),
+  
+  p_d,
+  
+  width = 3.0,
+  
+  height = 2.5,
+  
+  dpi = 600,
+  
+  bg = "white"
+)
+
+
+# 单独图 e
+ggsave(
+  
+  file.path(
+    dir_fig,
+    "Fig_e_joint_period1_200907.png"
+  ),
+  
+  p_e,
+  
+  width = 3.0,
+  
+  height = 2.5,
+  
+  dpi = 600,
+  
+  bg = "white"
+)
+
+
+# 单独图 f
+ggsave(
+  
+  file.path(
+    dir_fig,
+    "Fig_f_joint_period2_200907.png"
+  ),
+  
+  p_f,
+  
+  width = 3.0,
+  
+  height = 2.5,
+  
+  dpi = 600,
+  
+  bg = "white"
+)
+
+
+# ============================================================
+# 13. 最终检查
+# ============================================================
+
+cat("\n====================================\n")
+
+cat("新断点六联图全部处理完成！\n")
+
+cat("断点：2009年7月\n")
+
+cat("第一阶段：2000.02—2009.07\n")
+
+cat("第二阶段：2009.08—2023.12\n")
+
+cat("\n输出目录：\n")
+
+cat(dir_fig, "\n")
+
+cat("\n输出文件：\n")
+
+print(
+  list.files(
+    dir_fig,
+    full.names = FALSE
+  )
+)
+
+cat("\nCSV文件检查：\n")
+
+print(
+  data.table(
+    文件名 = c(
+      "kNDVI_tau_sig_BP.csv",
+      "AR1_tau_sig_BP.csv",
+      "kNDVI_neg_pos_percent_BP.csv",
+      "AR1_neg_pos_percent_BP.csv"
+    ),
+    是否存在 = file.exists(
+      file.path(
+        dir_csv,
+        c(
+          "kNDVI_tau_sig_BP.csv",
+          "AR1_tau_sig_BP.csv",
+          "kNDVI_neg_pos_percent_BP.csv",
+          "AR1_neg_pos_percent_BP.csv"
+        )
+      )
+    )
+  )
+)
+
+cat("\n六联图和四个CSV全部处理完成！\n")
+
+# ============================================================
+# END
+# ============================================================
+# ============================================================
+# 计算图a需要的两个阶段区域平均AR(1)时间序列Tau和P值
+# ============================================================
+
+library(Kendall)
+library(data.table)
+
+# 第一阶段
+stage1 <- df_ts_full[
+  date >= as.Date("2000-02-01") &
+    date <= as.Date("2009-07-01")
+]
+
+# 第二阶段
+stage2 <- df_ts_full[
+  date >= as.Date("2009-08-01") &
+    date <= as.Date("2023-12-01")
+]
+
+# Kendall检验
+result1 <- Kendall(
+  seq_len(nrow(stage1)),
+  stage1$a_mean
+)
+
+result2 <- Kendall(
+  seq_len(nrow(stage2)),
+  stage2$a_mean
+)
+
+# 输出结果
+result_tau <- data.table(
+  Period = c(
+    "2000.02-2009.07",
+    "2009.08-2023.12"
+  ),
+  Tau = c(
+    result1$tau,
+    result2$tau
+  ),
+  P_value = c(
+    result1$sl,
+    result2$sl
+  )
+)
+
+print(result_tau)
+
+# 保存
+fwrite(
+  result_tau,
+  file.path(dir_fig, "Fig_a_AR1_two_stage_Tau_P.csv")
+)
