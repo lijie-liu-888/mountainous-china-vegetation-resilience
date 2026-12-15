@@ -1,0 +1,488 @@
+
+############################################################
+# Fig. 3(c)
+# Relationship between precipitation, temperature and AR(1)
+#
+# X轴：多年平均年降水量
+# Y轴：多年平均气温
+# 颜色：长期平均AR(1)
+#
+# 仅使用三个TIF，不使用DEM
+# 研究区：AR(1)有效像元
+# 输出：600 dpi PNG + TIFF
+############################################################
+
+
+############################################################
+# 0. 清空环境
+############################################################
+
+rm(list = ls())
+gc()
+
+
+############################################################
+# 1. 加载程序包
+############################################################
+
+packages <- c(
+  "terra",
+  "data.table",
+  "ggplot2",
+  "scales"
+)
+
+for (p in packages) {
+  if (!requireNamespace(p, quietly = TRUE)) {
+    install.packages(p, dependencies = TRUE)
+  }
+}
+
+library(terra)
+library(data.table)
+library(ggplot2)
+
+terraOptions(progress = 1)
+
+
+############################################################
+# 2. 输入数据路径
+############################################################
+
+# 长期平均AR(1)
+fp_ar1 <- "H:/photo data/STL.AR(1)时间序列/长期AR1.tif"
+
+# 多年平均年总降水量
+fp_prec <- "H:/photo data/6个解释变量/平均降水量/多年平均年总降水.tif"
+
+# 多年平均气温
+fp_temp <- "H:/photo data/6个解释变量/平均温度/多年平均气温.tif"
+
+# 输出文件夹
+out_dir <- "H:/photo data/Fig3_重新绘制"
+
+dir.create(
+  out_dir,
+  showWarnings = FALSE,
+  recursive = TRUE
+)
+
+# 检查文件
+stopifnot(file.exists(fp_ar1))
+stopifnot(file.exists(fp_prec))
+stopifnot(file.exists(fp_temp))
+
+
+############################################################
+# 3. 读取三个栅格
+############################################################
+
+cat("\n========== 读取数据 ==========\n")
+
+ar1 <- rast(fp_ar1)
+prec <- rast(fp_prec)
+temp <- rast(fp_temp)
+
+names(ar1) <- "AR1"
+names(prec) <- "Precipitation"
+names(temp) <- "Temperature"
+
+cat("\nAR1：\n")
+print(ar1)
+
+cat("\n降水量：\n")
+print(prec)
+
+cat("\n气温：\n")
+print(temp)
+
+
+############################################################
+# 4. 以AR1为模板统一栅格
+############################################################
+
+align_raster <- function(r, template, method = "bilinear") {
+  
+  if (!same.crs(r, template)) {
+    
+    r <- project(
+      r,
+      template,
+      method = method
+    )
+    
+  } else {
+    
+    same_grid <- (
+      nrow(r) == nrow(template) &&
+        ncol(r) == ncol(template) &&
+        isTRUE(all.equal(
+          as.vector(res(r)),
+          as.vector(res(template)),
+          tolerance = 1e-8
+        )) &&
+        isTRUE(all.equal(
+          as.vector(ext(r)),
+          as.vector(ext(template)),
+          tolerance = 1e-8
+        )) &&
+        isTRUE(all.equal(
+          as.vector(origin(r)),
+          as.vector(origin(template)),
+          tolerance = 1e-8
+        ))
+    )
+    
+    if (!same_grid) {
+      
+      r <- resample(
+        r,
+        template,
+        method = method
+      )
+      
+    }
+  }
+  
+  return(r)
+}
+
+prec <- align_raster(
+  prec,
+  ar1,
+  method = "bilinear"
+)
+
+temp <- align_raster(
+  temp,
+  ar1,
+  method = "bilinear"
+)
+
+cat("\n三个栅格已统一到AR1网格。\n")
+
+
+############################################################
+# 5. 建立AR1有效像元掩膜
+############################################################
+
+ar1_valid <- ifel(
+  is.finite(ar1) &
+    ar1 >= 0 &
+    ar1 <= 0.9,
+  ar1,
+  NA
+)
+
+cat(
+  "\nAR1有效像元数量：",
+  global(
+    ifel(!is.na(ar1_valid), 1, NA),
+    "sum",
+    na.rm = TRUE
+  )[1, 1],
+  "\n"
+)
+
+
+############################################################
+# 6. 使用AR1有效像元掩膜提取三个变量
+############################################################
+
+prec_mask <- mask(
+  prec,
+  ar1_valid
+)
+
+temp_mask <- mask(
+  temp,
+  ar1_valid
+)
+
+# 组合三个栅格
+r_stack <- c(
+  ar1_valid,
+  prec_mask,
+  temp_mask
+)
+
+names(r_stack) <- c(
+  "AR1",
+  "Precipitation",
+  "Temperature"
+)
+
+# 提取共同有效像元
+df <- as.data.table(
+  as.data.frame(
+    r_stack,
+    na.rm = TRUE
+  )
+)
+
+# 删除无效记录
+df <- df[
+  is.finite(AR1) &
+    is.finite(Precipitation) &
+    is.finite(Temperature)
+]
+
+cat("\n========== 有效数据统计 ==========\n")
+cat("有效散点数量：", nrow(df), "\n")
+
+if (nrow(df) == 0) {
+  stop("没有共同有效像元，请检查三个栅格。")
+}
+
+
+############################################################
+# 7. 检查数据范围
+############################################################
+
+cat("\nAR1范围：\n")
+print(range(df$AR1))
+
+cat("\n降水量范围：\n")
+print(range(df$Precipitation))
+
+cat("\n气温范围：\n")
+print(range(df$Temperature))
+
+# 检查单位
+if (max(df$Precipitation) < 100) {
+  warning("降水量最大值小于100，请检查是否为mm单位。")
+}
+
+
+############################################################
+# 8. 设置新的AR1颜色渐变
+############################################################
+
+ar1_colors <- c(
+  "#FF2F00",
+  "#FF8800",
+  "#FFD900",
+  "#E7FF47",
+  "#AAFF9C",
+  "#40FFEF",
+  "#38B6FF",
+  "#365EFF",
+  "#0808FF"
+)
+
+
+############################################################
+# 9. 绘制Fig.3(c)
+############################################################
+
+p <- ggplot(
+  df,
+  aes(
+    x = Precipitation,
+    y = Temperature,
+    colour = AR1
+  )
+) +
+  
+  # 散点
+  geom_point(
+    size = 0.8,
+    alpha = 0.65,
+    shape = 16
+  ) +
+  
+  # AR1颜色图例
+  scale_colour_gradientn(
+    colours = ar1_colors,
+    limits = c(0, 0.9),
+    breaks = seq(0.1, 0.8, by = 0.1),
+    name = "AR(1)",
+    oob = scales::squish,
+    
+    guide = guide_colorbar(
+      direction = "horizontal",
+      title.position = "left",
+      title.hjust = 0.5,
+      barwidth = unit(5.5, "cm"),
+      barheight = unit(0.35, "cm"),
+      ticks = TRUE
+    )
+  ) +
+  
+  # X轴：降水量
+  scale_x_continuous(
+    name = "Average annual precipitation (mm)",
+    breaks = c(1000, 2000, 3000),
+    expand = c(0, 0)
+  ) +
+  
+  # Y轴：气温
+  scale_y_continuous(
+    name = "Average annual temperature (°C)",
+    breaks = c(-10, 0, 10, 20),
+    expand = c(0, 0)
+  ) +
+  
+  # 仅控制显示范围，不删除原始数据
+  coord_cartesian(
+    xlim = c(0, 3800),
+    ylim = c(-15, 26),
+    expand = FALSE
+  ) +
+  
+  # 与你上传的代码文件保持一致
+  theme_bw(base_size = 13) +
+  
+  theme(
+    
+    panel.grid = element_blank(),
+    
+    # 黑色边框
+    panel.border = element_rect(
+      colour = "black",
+      fill = NA,
+      linewidth = 1.2
+    ),
+    
+    # X轴标题
+    axis.title.x = element_text(
+      size = 13,
+      colour = "black",
+      margin = margin(t = 5)
+    ),
+    
+    # Y轴标题
+    axis.title.y = element_text(
+      size = 13,
+      colour = "black",
+      margin = margin(r = 5)
+    ),
+    
+    # X轴刻度
+    axis.text.x = element_text(
+      size = 12,
+      colour = "black"
+    ),
+    
+    # Y轴刻度
+    axis.text.y = element_text(
+      size = 12,
+      colour = "black"
+    ),
+    
+    # 刻度线
+    axis.ticks = element_line(
+      colour = "black",
+      linewidth = 0.6
+    ),
+    
+    # 刻度长度
+    axis.ticks.length = unit(
+      2,
+      "mm"
+    ),
+    
+    # 图例
+    legend.position = "bottom",
+    
+    legend.direction = "horizontal",
+    
+    legend.title = element_text(
+      size = 10,
+      colour = "black"
+    ),
+    
+    legend.text = element_text(
+      size = 9,
+      colour = "black"
+    ),
+    
+    legend.margin = margin(
+      t = 8,
+      b = 0
+    ),
+    
+    # 图边距
+    plot.margin = margin(
+      5, 5, 5, 5
+    )
+  )
+
+# 显示图形
+print(p)
+
+
+############################################################
+# 10. 输出600dpi PNG
+############################################################
+
+ggsave(
+  filename = file.path(
+    out_dir,
+    "Fig3c_Precipitation_Temperature_AR1.png"
+  ),
+  plot = p,
+  width = 3.2,
+  height = 5.2,
+  units = "in",
+  dpi = 600,
+  bg = "white"
+)
+
+
+############################################################
+# 11. 输出600dpi TIFF
+############################################################
+
+ggsave(
+  filename = file.path(
+    out_dir,
+    "Fig3c_Precipitation_Temperature_AR1.tif"
+  ),
+  plot = p,
+  width = 3.2,
+  height = 5.2,
+  units = "in",
+  dpi = 600,
+  compression = "lzw",
+  bg = "white"
+)
+
+
+############################################################
+# 12. 导出散点数据
+############################################################
+
+fwrite(
+  df,
+  file.path(
+    out_dir,
+    "Fig3c_Precipitation_Temperature_AR1_Data.csv"
+  )
+)
+
+
+############################################################
+# 13. 输出运行报告
+############################################################
+
+cat("\n")
+cat("========================================\n")
+cat("Fig. 3(c) 单图绘制完成！\n")
+cat("========================================\n")
+
+cat("有效像元数量：", nrow(df), "\n")
+
+cat("AR1范围：\n")
+print(range(df$AR1))
+
+cat("降水量范围：\n")
+print(range(df$Precipitation))
+
+cat("气温范围：\n")
+print(range(df$Temperature))
+
+cat("\n输出目录：\n")
+cat(out_dir, "\n")
+
+cat("========================================\n")
