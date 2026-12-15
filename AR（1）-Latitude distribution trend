@@ -1,0 +1,488 @@
+
+############################################################
+# Fig. 3(b) 纬度-AR(1)剖面图
+# 按照原始参考图恢复绘图风格
+#
+# 纬度分组：0.1°
+# 滑动窗口：9个纬度带
+# 平滑：居中滚动平均
+# 灰色阴影：整体SD × 0.8
+############################################################
+
+rm(list = ls())
+gc()
+
+# 1. 加载程序包
+packages <- c("terra", "sf", "data.table", "ggplot2", "zoo")
+
+for (p in packages) {
+  if (!requireNamespace(p, quietly = TRUE)) {
+    install.packages(p, dependencies = TRUE)
+  }
+}
+
+library(terra)
+library(sf)
+library(data.table)
+library(ggplot2)
+library(zoo)
+
+terraOptions(progress = 1)
+
+
+############################################################
+# 2. 输入数据路径
+############################################################
+
+fp_ar1 <- "H:/photo data/STL.AR(1)时间序列/长期AR1.tif"
+
+fp_dem <- "H:/photo data/西南地区森林韧性数据/对齐/Elevation/36374DEM_aln.tif"
+
+out_dir <- "H:/photo data/Fig3_重新绘制"
+
+dir.create(
+  out_dir,
+  showWarnings = FALSE,
+  recursive = TRUE
+)
+
+stopifnot(file.exists(fp_ar1))
+stopifnot(file.exists(fp_dem))
+
+
+############################################################
+# 3. 读取原始数据
+############################################################
+
+cat("\n========== 读取数据 ==========\n")
+
+ar1 <- rast(fp_ar1)
+dem <- rast(fp_dem)
+
+names(ar1) <- "AR1"
+names(dem) <- "DEM"
+
+cat("\nAR1信息：\n")
+print(ar1)
+
+cat("\nDEM信息：\n")
+print(dem)
+
+
+############################################################
+# 4. 栅格对齐
+############################################################
+
+if (!same.crs(ar1, dem)) {
+  
+  dem <- project(
+    dem,
+    ar1,
+    method = "near"
+  )
+  
+} else {
+  
+  grid_ok <- (
+    nrow(ar1) == nrow(dem) &&
+      ncol(ar1) == ncol(dem) &&
+      isTRUE(all.equal(
+        as.vector(res(ar1)),
+        as.vector(res(dem)),
+        tolerance = 1e-8
+      )) &&
+      isTRUE(all.equal(
+        as.vector(ext(ar1)),
+        as.vector(ext(dem)),
+        tolerance = 1e-8
+      )) &&
+      isTRUE(all.equal(
+        as.vector(origin(ar1)),
+        as.vector(origin(dem)),
+        tolerance = 1e-8
+      ))
+  )
+  
+  if (!grid_ok) {
+    dem <- resample(
+      dem,
+      ar1,
+      method = "near"
+    )
+  }
+}
+
+
+############################################################
+# 5. 建立36,374像元研究区掩膜
+############################################################
+
+study_mask <- ifel(
+  !is.na(dem),
+  1,
+  NA
+)
+
+mask_n <- global(
+  study_mask,
+  "sum",
+  na.rm = TRUE
+)[1, 1]
+
+cat("\n研究区像元数量：", mask_n, "\n")
+
+if (is.na(mask_n) || mask_n != 36374) {
+  stop(
+    paste0(
+      "研究区像元数量不是36,374，当前为",
+      mask_n,
+      "。请检查原始数据。"
+    )
+  )
+}
+
+
+############################################################
+# 6. 提取研究区AR(1)
+############################################################
+
+ar1_mask <- mask(
+  ar1,
+  study_mask
+)
+
+df <- as.data.table(
+  as.data.frame(
+    ar1_mask,
+    xy = TRUE,
+    na.rm = TRUE
+  )
+)
+
+setnames(
+  df,
+  c("x", "y", "AR1")
+)
+
+# AR1有效值筛选
+df <- df[
+  is.finite(AR1) &
+    AR1 >= 0 &
+    AR1 <= 0.9
+]
+
+cat("\n有效AR1像元数：", nrow(df), "\n")
+
+
+############################################################
+# 7. 转换为真实地理纬度
+############################################################
+
+points_sf <- st_as_sf(
+  as.data.frame(df[, .(x, y)]),
+  coords = c("x", "y"),
+  crs = st_crs(crs(ar1))
+)
+
+points_ll <- st_transform(
+  points_sf,
+  4326
+)
+
+coordinates <- st_coordinates(points_ll)
+
+df[, latitude := coordinates[, 2]]
+
+cat("\n真实纬度范围：\n")
+print(range(df$latitude))
+
+
+############################################################
+# 8. 按0.1°纬度分组
+############################################################
+
+LAT_WIDTH <- 0.1
+
+df[
+  ,
+  lat_bin := floor(latitude / LAT_WIDTH) * LAT_WIDTH
+]
+
+lat_stat <- df[
+  ,
+  .(
+    n = .N,
+    AR1_mean = mean(AR1, na.rm = TRUE)
+  ),
+  by = lat_bin
+]
+
+# 每个纬度带至少5个像元
+lat_stat <- lat_stat[n > 5]
+
+# 纬度中心
+lat_stat[
+  ,
+  latitude_mid := lat_bin + LAT_WIDTH / 2
+]
+
+setorder(
+  lat_stat,
+  latitude_mid
+)
+
+
+############################################################
+# 9. 建立完整连续纬度序列
+############################################################
+
+all_bins <- data.table(
+  lat_bin = seq(
+    min(lat_stat$lat_bin),
+    max(lat_stat$lat_bin),
+    by = LAT_WIDTH
+  )
+)
+
+lat_stat <- merge(
+  all_bins,
+  lat_stat,
+  by = "lat_bin",
+  all.x = TRUE
+)
+
+lat_stat[
+  ,
+  latitude_mid := lat_bin + LAT_WIDTH / 2
+]
+
+setorder(
+  lat_stat,
+  latitude_mid
+)
+
+
+############################################################
+# 10. 九个纬度带居中滚动平均
+############################################################
+
+K <- 3
+
+smooth_mean <- function(x) {
+  
+  zoo::rollapply(
+    x,
+    width = K,
+    FUN = function(z) {
+      
+      z <- z[is.finite(z)]
+      
+      if (length(z) == 0) {
+        return(NA_real_)
+      }
+      
+      mean(z)
+    },
+    align = "center",
+    fill = NA,
+    partial = TRUE
+  )
+}
+
+lat_stat[
+  ,
+  AR1_mean_s := smooth_mean(AR1_mean)
+]
+
+# 去除无法得到平滑均值的记录
+plot_data <- lat_stat[
+  is.finite(AR1_mean_s)
+]
+
+
+############################################################
+# 11. 灰色阴影：整体SD × 0.8
+############################################################
+
+global_sd <- sd(
+  df$AR1,
+  na.rm = TRUE
+)
+
+sd_factor <- 0.1
+
+cat("\n整体AR1标准差：", global_sd, "\n")
+cat("阴影带宽系数：", sd_factor, "\n")
+
+plot_data[
+  ,
+  AR1_low := pmax(
+    0,
+    AR1_mean_s - sd_factor * global_sd
+  )
+]
+
+plot_data[
+  ,
+  AR1_high := pmin(
+    0.9,
+    AR1_mean_s + sd_factor * global_sd
+  )
+]
+
+
+############################################################
+# 12. 绘制最终纬度剖面图
+############################################################
+
+p <- ggplot(
+  plot_data,
+  aes(y = latitude_mid)
+) +
+  
+  # 灰色标准差区域
+  geom_ribbon(
+    aes(
+      xmin = AR1_low,
+      xmax = AR1_high
+    ),
+    orientation = "y",
+    fill = "grey80",
+    colour = NA,
+    alpha = 0.8
+  ) +
+  
+  # 黑色均值曲线
+  geom_path(
+    aes(x = AR1_mean_s),
+    colour = "black",
+    linewidth = 0.55,
+    lineend = "round"
+  ) +
+  
+  # X轴
+  scale_x_continuous(
+    name = "AR(1)",
+    limits = c(0.68, 0.82),
+    breaks = c(0.7, 0.8),
+    labels = c("0.7", "0.8"),
+    expand = c(0, 0)
+  ) +
+  
+  # Y轴
+  scale_y_continuous(
+    name = "Latitude (°)",
+    limits = c(14, 50.5),
+    breaks = c(20, 30, 40, 50),
+    labels = c("20°", "30°", "40°", "50°"),
+    expand = c(0, 0)
+  ) +
+  
+  theme_bw(base_size = 14) +
+  
+  theme(
+    panel.grid = element_blank(),
+    
+    panel.border = element_rect(
+      colour = "black",
+      fill = NA,
+      linewidth = 1.2
+    ),
+    
+    axis.title.x = element_text(
+      size = 14,
+      colour = "black",
+      margin = margin(t = 5)
+    ),
+    
+    axis.title.y = element_text(
+      size = 14,
+      colour = "black",
+      margin = margin(r = 5)
+    ),
+    
+    axis.text.x = element_text(
+      size = 12,
+      colour = "black"
+    ),
+    
+    axis.text.y = element_text(
+      size = 12,
+      colour = "black"
+    ),
+    
+    axis.ticks = element_line(
+      colour = "black",
+      linewidth = 0.6
+    ),
+    
+    axis.ticks.length = unit(
+      2,
+      "mm"
+    ),
+    
+    plot.margin = margin(5, 5, 5, 5)
+  )
+
+print(p)
+
+
+############################################################
+# 13. 输出600dpi PNG
+############################################################
+
+ggsave(
+  filename = file.path(
+    out_dir,
+    "Fig3b_Latitude_AR1_Final.png"
+  ),
+  plot = p,
+  width = 3,
+  height = 5.2,
+  units = "in",
+  dpi = 600,
+  bg = "white"
+)
+
+
+############################################################
+# 14. 输出600dpi TIFF
+############################################################
+
+ggsave(
+  filename = file.path(
+    out_dir,
+    "Fig3b_Latitude_AR1_Final.tif"
+  ),
+  plot = p,
+  width = 3,
+  height = 5.2,
+  units = "in",
+  dpi = 600,
+  compression = "lzw",
+  bg = "white"
+)
+
+
+############################################################
+# 15. 导出统计数据
+############################################################
+
+fwrite(
+  lat_stat,
+  file.path(
+    out_dir,
+    "Fig3b_Latitude_AR1_Statistics.csv"
+  )
+)
+
+cat("\n====================================\n")
+cat("Fig.3(b) 绘制完成！\n")
+cat("研究区像元数：", mask_n, "\n")
+cat("有效AR1像元数：", nrow(df), "\n")
+cat("纬度分组间隔：", LAT_WIDTH, "度\n")
+cat("滚动窗口：", K, "\n")
+cat("整体SD：", global_sd, "\n")
+cat("阴影系数：", sd_factor, "\n")
+cat("输出目录：", out_dir, "\n")
+cat("====================================\n")
