@@ -1,1 +1,69 @@
+/**** 0) 必填参数，改成你的研究区资产 ID ****/
+var AOI_ASSET = 'projects/my-project-shanqv/assets/shanqv';  // ← 改这里
+
+/***** 1) 读取研究区与 WWF Biomes *****/
+var fc  = ee.FeatureCollection(AOI_ASSET);
+// 融合并修复拓扑，避免 buffer(0) 报错
+var aoi = fc.union(1).geometry();
+
+var ecoreg = ee.FeatureCollection('RESOLVE/ECOREGIONS/2017')
+  .filterBounds(aoi);   // 先按范围过滤，减小计算量
+
+/***** 2) 栅格化 BIOME 并裁剪到研究区 *****/
+var biomeImg = ee.Image().paint({
+  featureCollection: ecoreg,
+  color: 'BIOME',
+  width: 0
+}).toInt16()
+  .clipToCollection(fc);
+
+/***** 3) 预览与自检 *****/
+Map.centerObject(aoi, 5);
+var palette14 = [
+  'a6cee3','1f78b4','b2df8a','33a02c','fb9a99','e31a1c','fdbf6f',
+  'ff7f00','cab2d6','6a3d9a','ffff99','b15928','8dd3c7','bebada'
+];
+Map.addLayer(fc, {color: 'yellow'}, 'AOI', false);
+Map.addLayer(biomeImg, {min: 1, max: 14, palette: palette14}, 'BIOME in AOI');
+
+// 自检
+print('像元个数 10 km', biomeImg.reduceRegion(ee.Reducer.count(), aoi, 10000, null, null, true));
+print('值直方图', biomeImg.reduceRegion(ee.Reducer.frequencyHistogram(), aoi, 10000, null, null, true));
+
+/***** 4) 导出 TIF 10 km *****/
+var proj10km = ee.Projection('EPSG:3857').atScale(10000);
+// 若希望研究区外为 0 而不是空值
+var biomeFilled = biomeImg.unmask(0).toInt16();
+
+Export.image.toDrive({
+  image: biomeFilled.reproject(proj10km),
+  description: 'BIOME_in_AOI_10km_TIF',
+  folder: 'GEE_Export',
+  fileNamePrefix: 'BIOME_in_AOI_10km',
+  region: aoi.bounds(1),
+  crs: 'EPSG:3857',
+  scale: 10000,
+  maxPixels: 1e13,
+  skipEmptyTiles: true,
+  fileFormat: 'GeoTIFF'
+});
+
+/***** 5) 导出 SHP 多边形 *****/
+// 用几何相交裁剪每个生态区，然后写入裁剪后面积
+var ecoregClip = ecoreg.map(function(f){
+  var g = f.geometry().intersection(aoi, ee.ErrorMargin(1));
+  var area_m2 = g.area(1);
+  // 用面积属性过滤空几何
+  return ee.Feature(g, f.toDictionary()).set('area_m2', area_m2);
+})
+// 只保留面积大于 0 的要素
+.filter(ee.Filter.gt('area_m2', 0));
+
+Export.table.toDrive({
+  collection: ecoregClip,
+  description: 'Ecoregions_in_AOI_SHP',
+  folder: 'GEE_Export',
+  fileNamePrefix: 'Ecoregions_in_AOI',
+  fileFormat: 'SHP'
+});
 
