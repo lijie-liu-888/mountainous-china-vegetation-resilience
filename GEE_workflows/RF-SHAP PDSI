@@ -1,1 +1,68 @@
+/***** ===== 0) 必改：你的资产与导出文件夹 ===== *****/
+var AOI_MASK_ASSET = 'users/你的ID/China_Mountains_mask_albers';  // 你的 Albers 栅格掩膜，像元=1 为研究区
+var OUT_FOLDER = 'TC_10km_PDSI_full';                             // Google Drive 目标文件夹
 
+/***** ===== 1) 读取掩膜，确定 10 km Albers 投影 ===== *****/
+var aoiMask = ee.Image(AOI_MASK_ASSET);
+var REGION  = aoiMask.geometry();
+// 用掩膜自带投影并固定到 10 km（Albers）
+var PROJ10K = aoiMask.projection().atScale(10000);
+
+// TerraClimate 数据集与 PDSI 波段
+var tcPdsi = ee.ImageCollection('IDAHO_EPSCOR/TERRACLIMATE').select('pdsi');
+
+/***** ===== 2) 生成月份序列：2000-02 ~ 2023-12 ===== *****/
+// 用纯 JS 构建一个客户端数组，便于 for 循环创建导出任务
+function monthSeq(start, end) {
+  var s = new Date(start + '-01');   // e.g., "2000-02-01"
+  var e = new Date(end   + '-01');
+  var arr = [];
+  while (s <= e) {
+    var yyyy = s.getUTCFullYear();
+    var mm   = (s.getUTCMonth() + 1).toString().padStart(2, '0');
+    arr.push(yyyy + '-' + mm);
+    // 前进 1 个月
+    s.setUTCMonth(s.getUTCMonth() + 1);
+  }
+  return arr;
+}
+var MONTHS = monthSeq('2000-02', '2023-12');   // 共 299 个月
+
+/***** ===== 3) 单月导出函数：裁剪、掩膜、设投影、÷100 还原 ===== *****/
+function exportPdsiOneMonth(ym) {
+  var start = ee.Date(ym + '-01');
+  var imRaw = ee.Image(
+    tcPdsi.filterDate(start, start.advance(1, 'month')).first()
+  );
+
+  var im = imRaw
+    .clip(REGION)
+    .updateMask(aoiMask.gt(0))
+    .reproject({crs: PROJ10K})   // 10 km Albers
+    .divide(100)                 // ← PDSI 缩放因子，恢复到正常数值
+    .rename('pdsi');
+
+  Export.image.toDrive({
+    image: im.toFloat(),
+    description: 'TC_pdsi_' + ym.replace('-', '_'),
+    folder: OUT_FOLDER,
+    fileNamePrefix: 'TC_pdsi_' + ym,
+    region: REGION,
+    // 关键：不再显式传 crs，沿用影像已有的 Albers 投影
+    scale: 10000,
+    maxPixels: 1e13
+  });
+}
+
+/***** ===== 4) 批量创建导出任务 ===== *****/
+MONTHS.forEach(exportPdsiOneMonth);
+
+// 可视化快速自检（任选一月查看）
+var previewMonth = '2010-08';
+var startPreview = ee.Date(previewMonth + '-01');
+var imPreview = ee.Image(
+  tcPdsi.filterDate(startPreview, startPreview.advance(1,'month')).first()
+).clip(REGION).updateMask(aoiMask.gt(0)).reproject({crs: PROJ10K}).divide(100);
+
+Map.centerObject(REGION, 5);
+Map.addLayer(imPreview, {min:-6, max:6, palette:['#2166ac','#f7f7f7','#b2182b']}, 'PDSI '+previewMonth);
