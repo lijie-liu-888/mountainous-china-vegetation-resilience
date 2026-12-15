@@ -1,0 +1,2407 @@
+
+# ============================================================
+# 中国山区植被韧性驱动因子分析
+# 去除kNDVI对照组
+# kNDVI仅用于与全因子模型保持一致的有效像元筛选，不进入RF预测变量
+# 新断点：2009年7月
+#
+# 10 km空间网格，原有研究方法不变
+#
+# 月度动态因子第一阶段：2000.02—2009.07
+# 月度动态因子第二阶段：2009.08—2022.12
+# HFP为年度数据：第一阶段2001—2009，第二阶段2010—2022
+#
+# AR1实际可用时间：
+# 第一阶段：2005.01—2009.07
+# 第二阶段：2009.08—2022.12
+#
+# 动态变量：Stage II mean - Stage I mean
+# 静态变量：Elevation、CH，直接使用原值
+#
+# 输出：
+# 1. AR1两个阶段均值及差值
+# 2. 7个动态驱动因子的阶段均值及差值（不含kNDVI）
+# 3. 10 km完整模型数据
+# 4. 8个群落独立RF模型
+# 5. SHAP重要性及前4个驱动因子
+# 6. 各群落SHAP散点图及组合图
+# ============================================================
+
+
+# ============================================================
+# 0. 环境与依赖包
+# ============================================================
+
+rm(list = ls())
+gc()
+
+options(
+  repos = c(CRAN = "https://cloud.r-project.org"),
+  timeout = 600
+)
+
+packages <- c(
+  "terra",
+  "data.table",
+  "ranger",
+  "ggplot2",
+  "cowplot"
+)
+
+missing <- packages[
+  !vapply(packages, requireNamespace, logical(1), quietly = TRUE)
+]
+
+if (length(missing) > 0) {
+  install.packages(missing, dependencies = TRUE)
+}
+
+suppressPackageStartupMessages({
+  library(terra)
+  library(data.table)
+  library(ranger)
+  library(ggplot2)
+  library(cowplot)
+})
+
+set.seed(2025)
+
+terraOptions(
+  progress = 1,
+  memfrac = 0.8,
+  todisk = TRUE
+)
+
+
+# ============================================================
+# 1. 路径设置
+# ============================================================
+
+# 9个驱动因子原始数据根目录
+IN_ROOT <- "H:/photo data/西南地区森林韧性数据/对齐"
+
+# 10 km网格模板
+TEMPLATE <- "H:/photo data/tycj2/yanmo36374.tif"
+
+# 研究区边界
+AOI_SHP <- paste0(
+  "H:/photo data/shanqv/36374shanqv/",
+  "roi_clip_to_mask_exact.shp"
+)
+
+# 群落分类
+BIOME_TIF <- paste0(
+  "H:/photo data/西南地区森林韧性数据/",
+  "生物群落/36374clip/",
+  "BIOME_in_AOI_10km_clip.tif"
+)
+
+# AR1月度数据目录
+# 自动检查以下几个可能的位置
+AR1_CANDIDATES <- c(
+  "H:/photo data/STL.AR(1)时间序列/AR1_win60_t19/2000-2022",
+  "H:/photo data/STL.AR(1)时间序列/AR1_win60_t19 2000-2022",
+  "H:/photo data/STL.AR(1)时间序列/AR1_win60_t19"
+)
+
+ar1_found <- AR1_CANDIDATES[
+  dir.exists(AR1_CANDIDATES)
+]
+
+if (length(ar1_found) == 0) {
+  stop(
+    "没有找到AR1数据文件夹，请修改AR1_CANDIDATES路径。"
+  )
+}
+
+AR1_DIR <- ar1_found[1]
+
+# 输出根目录：不覆盖之前的结果
+OUT_ROOT <- paste0(
+  "H:/photo data/西南地区森林韧性数据/",
+  "200907_不含kNDVI_月度版"
+)
+
+# 自动创建输出文件夹
+DIR_AR1 <- file.path(OUT_ROOT, "01_AR1阶段均值")
+DIR_MEAN <- file.path(OUT_ROOT, "02_驱动因子阶段均值")
+DIR_DELTA <- file.path(OUT_ROOT, "03_驱动因子差值")
+DIR_STATIC <- file.path(OUT_ROOT, "04_静态因子")
+DIR_MODEL <- file.path(OUT_ROOT, "05_RF_SHAP模型")
+DIR_TABLE <- file.path(OUT_ROOT, "06_数据表")
+DIR_FIG <- file.path(OUT_ROOT, "07_散点图")
+
+all_dirs <- c(
+  OUT_ROOT, DIR_AR1, DIR_MEAN, DIR_DELTA,
+  DIR_STATIC, DIR_MODEL, DIR_TABLE, DIR_FIG
+)
+
+for (d in all_dirs) {
+  if (!dir.exists(d)) {
+    dir.create(d, recursive = TRUE, showWarnings = TRUE)
+  }
+  if (!dir.exists(d)) {
+    stop(
+      "无法创建输出文件夹，请检查磁盘、权限或同名文件：\n",
+      d
+    )
+  }
+}
+
+message("输出根目录：", normalizePath(OUT_ROOT, winslash = "/", mustWork = FALSE))
+message("阶段均值目录：", normalizePath(DIR_MEAN, winslash = "/", mustWork = FALSE))
+message("阶段差值目录：", normalizePath(DIR_DELTA, winslash = "/", mustWork = FALSE))
+
+
+# ============================================================
+# 2. 时间与分析参数
+# ============================================================
+
+# 新断点：2009年7月
+BREAK_DATE <- as.Date("2009-07-01")
+
+# 月度动态因子的时间划分：严格按照月度断点切分
+# 第一阶段：2000-02 至 2009-07（含2009年1—7月）
+# 第二阶段：2009-08 至 2022-12（含2009年8—12月）
+MONTHLY_START <- as.Date("2000-02-01")
+MONTHLY_STAGE1_END <- as.Date("2009-07-01")
+MONTHLY_STAGE2_START <- as.Date("2009-08-01")
+ANALYSIS_END <- as.Date("2022-12-01")
+
+# 仅HFP为年度数据：2009年整体归入第一阶段
+HFP_STAGE1_YEARS <- 2001:2009
+HFP_STAGE2_YEARS <- 2010:2022
+
+# AR(1)可用数据时间（保持原有正确的月度切分）
+AR1_START <- as.Date("2005-01-01")
+AR1_STAGE1_END <- as.Date("2009-07-01")
+AR1_STAGE2_START <- as.Date("2009-08-01")
+
+# 原有随机森林参数
+SEED <- 2025
+N_TREES <- 1000
+MAX_MODEL_N <- 200000
+
+# SHAP参数
+MAX_SHAP_N <- 3000
+BACKGROUND_N <- 500
+SHAP_NSIM <- 64
+
+# 最少有效像元
+MIN_BIOME_N <- 10
+
+# 前4个主导因子
+TOP_N <- 4
+
+
+# ============================================================
+# 3. 驱动因子设置
+# ============================================================
+
+# 静态因子
+STATIC_VARS <- c(
+  "Elevation",
+  "CH"
+)
+
+# 动态因子（去除kNDVI，保留其余7个动态因子）
+DYNAMIC_VARS <- c(
+  "SSRD",
+  "MAP",
+  "PDSI",
+  "MAT",
+  "SM",
+  "VPD",
+  "HFP"
+)
+
+# 模型变量顺序：延续原代码，仅去除kNDVI
+ALL_VARS <- c(
+  "Elevation",
+  "CH",
+  "SSRD",
+  "MAP",
+  "PDSI",
+  "MAT",
+  "SM",
+  "VPD",
+  "HFP"
+)
+
+# 图中变量标签
+# 静态变量直接显示名称；动态变量使用Δ + 驱动因子名称
+FEATURE_LABELS <- c(
+  Elevation = "DEM",
+  CH = "CH",
+  SSRD = "ΔSSRD",
+  MAP = "ΔMAP",
+  PDSI = "ΔPDSI",
+  MAT = "ΔMAT",
+  SM = "ΔSM",
+  VPD = "ΔVPD",
+  HFP = "ΔHFP"
+)
+
+# 群落编码
+# 排除6 = BoCF，沿用原8群落分析
+BIOME_MAP <- c(
+  "1" = "TrMBF",
+  "4" = "TeBF",
+  "5" = "TeCF",
+  "8" = "TeGSS",
+  "9" = "TeSS",
+  "10" = "MGS",
+  "11" = "TUN",
+  "13" = "DXS"
+)
+
+BIOME_ORDER <- unname(BIOME_MAP)
+
+
+# ============================================================
+# 4. 路径检查
+# ============================================================
+
+check_paths <- c(
+  IN_ROOT,
+  TEMPLATE,
+  AOI_SHP,
+  BIOME_TIF,
+  AR1_DIR
+)
+
+for (p in check_paths) {
+  if (!file.exists(p) && !dir.exists(p)) {
+    stop("输入路径不存在：", p)
+  }
+}
+
+for (v in c(STATIC_VARS, DYNAMIC_VARS)) {
+  if (!dir.exists(file.path(IN_ROOT, v))) {
+    stop("缺少驱动因子文件夹：", v)
+  }
+}
+
+message("所有主要路径检查通过。")
+
+
+# ============================================================
+# 5. 读取10 km模板与研究区
+# ============================================================
+
+message("\n读取10 km模板……")
+
+grid <- terra::rast(TEMPLATE)[[1]]
+
+aoi <- terra::vect(AOI_SHP)
+
+aoi <- terra::project(
+  aoi,
+  terra::crs(grid)
+)
+
+# 在原始模板上建立研究区掩膜
+# 不重新创建网格，不改变像元位置
+roi_mask <- terra::rasterize(
+  aoi,
+  grid,
+  field = 1,
+  background = NA
+)
+
+roi_mask <- terra::mask(
+  roi_mask,
+  grid
+)
+
+cat("模板行数：", nrow(grid), "\n")
+cat("模板列数：", ncol(grid), "\n")
+cat("模板分辨率：", terra::res(grid), "\n")
+cat(
+  "有效网格数量：",
+  terra::global(!is.na(roi_mask), "sum", na.rm = TRUE)[1, 1],
+  "\n"
+)
+
+
+# ============================================================
+# 6. 通用工具函数
+# ============================================================
+
+write_tif <- function(x, path) {
+  
+  out_dir <- dirname(path)
+  
+  if (!dir.exists(out_dir)) {
+    dir.create(
+      out_dir,
+      recursive = TRUE,
+      showWarnings = TRUE
+    )
+  }
+  
+  if (!dir.exists(out_dir)) {
+    stop(
+      "write_tif无法写出文件：输出目录不存在或创建失败。\n",
+      "目标目录：", out_dir, "\n",
+      "目标文件：", path, "\n",
+      "请检查H盘是否可用、目录权限，以及是否存在同名文件。"
+    )
+  }
+  
+  terra::writeRaster(
+    x,
+    filename = path,
+    overwrite = TRUE,
+    datatype = "FLT4S",
+    gdal = c("COMPRESS=LZW")
+  )
+  
+  if (!file.exists(path)) {
+    stop("writeRaster执行后未发现输出文件：", path)
+  }
+  
+  message("已输出：", path)
+}
+
+
+# 安全均值
+safe_mean <- function(v, ...) {
+  
+  v <- v[is.finite(v)]
+  
+  if (length(v) == 0) {
+    return(NA_real_)
+  }
+  
+  mean(v)
+}
+
+
+# 安全求和
+safe_sum <- function(v, ...) {
+  
+  v <- v[is.finite(v)]
+  
+  if (length(v) == 0) {
+    return(NA_real_)
+  }
+  
+  sum(v)
+}
+
+
+# 连续栅格对齐
+align_to_grid <- function(x, method = "bilinear") {
+  
+  same <- terra::compareGeom(
+    x[[1]],
+    grid,
+    stopOnError = FALSE
+  )
+  
+  if (!same) {
+    
+    message("正在对齐栅格……")
+    
+    x <- terra::project(
+      x,
+      grid,
+      method = method
+    )
+  }
+  
+  x <- terra::mask(x, roi_mask)
+  x <- terra::mask(x, grid)
+  
+  x
+}
+
+
+# ============================================================
+# 7. 自动识别文件年月
+# ============================================================
+
+parse_time_token <- function(x) {
+  
+  b <- basename(x)
+  
+  # 优先识别年月 YYYYMM、YYYY_MM、YYYY-MM
+  m <- regexpr(
+    "(?<![0-9])(?:19|20)[0-9]{2}[-_.]?(?:0[1-9]|1[0-2])(?![0-9])",
+    b,
+    perl = TRUE
+  )
+  
+  if (m[1] > 0) {
+    
+    token <- regmatches(b, m)
+    
+    digits <- gsub("[^0-9]", "", token)
+    
+    yy <- as.integer(substr(digits, 1, 4))
+    mm <- as.integer(substr(digits, 5, 6))
+    
+    return(list(
+      type = "monthly",
+      date = as.Date(sprintf("%04d-%02d-01", yy, mm))
+    ))
+  }
+  
+  # 再识别年度 YYYY
+  m2 <- regexpr(
+    "(?<![0-9])(?:19|20)[0-9]{2}(?![0-9])",
+    b,
+    perl = TRUE
+  )
+  
+  if (m2[1] > 0) {
+    
+    token <- regmatches(b, m2)
+    
+    yy <- as.integer(token)
+    
+    return(list(
+      type = "annual",
+      date = as.Date(sprintf("%04d-01-01", yy))
+    ))
+  }
+  
+  NULL
+}
+
+
+# ============================================================
+# 8. 读取月度或年度栅格序列
+# ============================================================
+
+read_time_stack <- function(folder, varname) {
+  
+  message("\n读取变量：", varname)
+  
+  fs <- list.files(
+    folder,
+    pattern = "\\.tif(f)?$",
+    full.names = TRUE,
+    recursive = TRUE,
+    ignore.case = TRUE
+  )
+  
+  if (length(fs) == 0) {
+    stop("没有找到TIF：", folder)
+  }
+  
+  if (length(fs) > 1) {
+    
+    infos <- lapply(fs, parse_time_token)
+    
+    if (any(vapply(infos, is.null, logical(1)))) {
+      stop(
+        varname,
+        "存在无法从文件名识别年月的TIF，请检查文件名。"
+      )
+    }
+    
+    types <- vapply(
+      infos,
+      function(z) z$type,
+      character(1)
+    )
+    
+    if (length(unique(types)) != 1) {
+      stop(varname, "同时存在月度和年度文件，不能自动混合。")
+    }
+    
+    dates <- as.Date(
+      vapply(
+        infos,
+        function(z) as.character(z$date),
+        character(1)
+      )
+    )
+    
+    if (anyDuplicated(dates)) {
+      stop(varname, "存在重复日期。")
+    }
+    
+    # 每个输入文件必须是单波段
+    for (f in fs) {
+      if (terra::nlyr(terra::rast(f)) != 1) {
+        stop("单文件多波段，请先检查：", f)
+      }
+    }
+    
+    ord <- order(dates)
+    
+    fs <- fs[ord]
+    dates <- dates[ord]
+    
+    r <- terra::rast(fs)
+    
+  } else {
+    
+    r <- terra::rast(fs[1])
+    
+    layer_names <- names(r)
+    
+    infos <- lapply(layer_names, parse_time_token)
+    
+    if (any(vapply(infos, is.null, logical(1)))) {
+      stop(
+        varname,
+        "的多波段图层名没有日期信息，不能自动识别时间。"
+      )
+    }
+    
+    types <- vapply(
+      infos,
+      function(z) z$type,
+      character(1)
+    )
+    
+    if (length(unique(types)) != 1) {
+      stop(varname, "图层中混有月度和年度数据。")
+    }
+    
+    dates <- as.Date(
+      vapply(
+        infos,
+        function(z) as.character(z$date),
+        character(1)
+      )
+    )
+    
+    if (anyDuplicated(dates)) {
+      stop(varname, "存在重复日期。")
+    }
+    
+    ord <- order(dates)
+    
+    dates <- dates[ord]
+    r <- r[[ord]]
+  }
+  
+  type <- if (
+    length(dates) > 1 &&
+    format(dates[2], "%Y-%m") != format(dates[1], "%Y-%m") &&
+    as.integer(format(dates[2], "%m")) ==
+    as.integer(format(dates[1], "%m")) &&
+    as.integer(format(dates[2], "%Y")) ==
+    as.integer(format(dates[1], "%Y")) + 1
+  ) {
+    "annual"
+  } else {
+    if (grepl("monthly", types[1], ignore.case = TRUE)) {
+      "monthly"
+    } else {
+      if (
+        length(dates) == 1 &&
+        nchar(format(dates, "%Y")) == 4
+      ) "annual" else {
+        # 根据日期是否均为1月1日判断年度数据
+        if (all(format(dates, "%m-%d") == "01-01")) {
+          "annual"
+        } else {
+          "monthly"
+        }
+      }
+    }
+  }
+  
+  # 直接根据日期判断
+  if (all(format(dates, "%m-%d") == "01-01")) {
+    type <- "annual"
+  } else {
+    type <- "monthly"
+  }
+  
+  names(r) <- if (type == "monthly") {
+    format(dates, "%Y%m")
+  } else {
+    format(dates, "%Y")
+  }
+  
+  list(
+    raster = r,
+    dates = dates,
+    type = type
+  )
+}
+
+
+# ============================================================
+# 9. 按实际时间分辨率计算动态变量阶段均值与差值
+#
+# 月度变量：直接使用断点前、后的全部月度图层计算阶段均值
+#   Stage I : MONTHLY_START — 2009-07
+#   Stage II: 2009-08 — 2022-12
+#
+# 年度变量仅HFP：2001—2009 vs. 2010—2022
+#   2009年整体归入Stage I，不剔除任何年份
+#
+# 所有动态变量：Delta = Stage II mean - Stage I mean
+# ============================================================
+
+delta_list <- list()
+manifest_list <- list()
+
+for (variable in DYNAMIC_VARS) {
+  
+  message(
+    "\n====================================",
+    "\n计算动态因子：", variable,
+    "\n===================================="
+  )
+  
+  folder <- file.path(IN_ROOT, variable)
+  
+  # 读取原始月度或年度栅格序列
+  ts <- read_time_stack(
+    folder,
+    variable
+  )
+  
+  # 对齐原始数据到10 km模板
+  r <- align_to_grid(
+    ts$raster,
+    method = "bilinear"
+  )
+  
+  # ----------------------------------------------------------
+  # A. HFP：年度数据，2009年整体归入第一阶段
+  # ----------------------------------------------------------
+  if (variable == "HFP") {
+    
+    if (ts$type != "annual") {
+      stop("HFP应为年度数据，但识别结果为：", ts$type)
+    }
+    
+    years <- as.integer(format(ts$dates, "%Y"))
+    
+    if (anyDuplicated(years)) {
+      stop("HFP年度数据存在重复年份。")
+    }
+    
+    idx1 <- match(HFP_STAGE1_YEARS, years)
+    idx2 <- match(HFP_STAGE2_YEARS, years)
+    
+    if (anyNA(idx1)) {
+      stop(
+        "HFP缺少第一阶段年度：",
+        paste(HFP_STAGE1_YEARS[is.na(idx1)], collapse = ", ")
+      )
+    }
+    
+    if (anyNA(idx2)) {
+      stop(
+        "HFP缺少第二阶段年度：",
+        paste(HFP_STAGE2_YEARS[is.na(idx2)], collapse = ", ")
+      )
+    }
+    
+    mean1 <- terra::app(
+      r[[idx1]],
+      fun = safe_mean
+    )
+    
+    mean2 <- terra::app(
+      r[[idx2]],
+      fun = safe_mean
+    )
+    
+    stage1_tag <- "2001_2009"
+    stage2_tag <- "2010_2022"
+    stage1_period <- "2001-2009 (annual; 2009 included in Stage I)"
+    stage2_period <- "2010-2022 (annual)"
+    
+  } else {
+    
+    # --------------------------------------------------------
+    # B. 其余动态因子：月度数据，严格按2009年7月断点切分
+    # --------------------------------------------------------
+    if (ts$type != "monthly") {
+      stop(
+        variable,
+        "应为月度数据，但识别结果为：", ts$type,
+        "。本脚本仅HFP允许年度数据。"
+      )
+    }
+    
+    dates <- ts$dates
+    
+    expected_dates <- seq(
+      MONTHLY_START,
+      ANALYSIS_END,
+      by = "month"
+    )
+    
+    if (!identical(as.character(dates), as.character(expected_dates))) {
+      missing_dates <- setdiff(as.character(expected_dates), as.character(dates))
+      extra_dates <- setdiff(as.character(dates), as.character(expected_dates))
+      stop(
+        variable,
+        "月度数据必须连续覆盖",
+        format(MONTHLY_START, "%Y-%m"), "至",
+        format(ANALYSIS_END, "%Y-%m"),
+        "。缺失月份：",
+        paste(head(missing_dates, 12), collapse = ", "),
+        "；额外月份：",
+        paste(head(extra_dates, 12), collapse = ", ")
+      )
+    }
+    
+    idx1 <- which(
+      dates >= MONTHLY_START &
+        dates <= MONTHLY_STAGE1_END
+    )
+    
+    idx2 <- which(
+      dates >= MONTHLY_STAGE2_START &
+        dates <= ANALYSIS_END
+    )
+    
+    expected_stage1 <- seq(
+      MONTHLY_START,
+      MONTHLY_STAGE1_END,
+      by = "month"
+    )
+    
+    expected_stage2 <- seq(
+      MONTHLY_STAGE2_START,
+      ANALYSIS_END,
+      by = "month"
+    )
+    
+    if (length(idx1) != length(expected_stage1) ||
+        length(idx2) != length(expected_stage2)) {
+      stop(variable, "月度阶段月份数与预期不一致，请检查时间序列。")
+    }
+    
+    mean1 <- terra::app(
+      r[[idx1]],
+      fun = safe_mean
+    )
+    
+    mean2 <- terra::app(
+      r[[idx2]],
+      fun = safe_mean
+    )
+    
+    stage1_tag <- "200002_200907"
+    stage2_tag <- "200908_202212"
+    stage1_period <- "2000-02 to 2009-07 (monthly; all months)"
+    stage2_period <- "2009-08 to 2022-12 (monthly; all months)"
+  }
+  
+  # 第二阶段减第一阶段
+  delta <- mean2 - mean1
+  
+  names(mean1) <- paste0(variable, "_Stage1")
+  names(mean2) <- paste0(variable, "_Stage2")
+  names(delta) <- variable
+  
+  # 阶段均值文件名按各变量真实时间尺度标注
+  stage1_file <- file.path(
+    DIR_MEAN,
+    paste0(variable, "_Stage1_mean_", stage1_tag, ".tif")
+  )
+  
+  stage2_file <- file.path(
+    DIR_MEAN,
+    paste0(variable, "_Stage2_mean_", stage2_tag, ".tif")
+  )
+  
+  delta_file <- file.path(
+    DIR_DELTA,
+    paste0(variable, "_delta_p2_minus_p1.tif")
+  )
+  
+  write_tif(mean1, stage1_file)
+  write_tif(mean2, stage2_file)
+  write_tif(delta, delta_file)
+  
+  delta_list[[variable]] <- delta
+  
+  manifest_list[[variable]] <- data.table(
+    variable = variable,
+    source_temporal_type = ts$type,
+    operation = "Stage2_mean_minus_Stage1_mean",
+    stage1_period = stage1_period,
+    stage2_period = stage2_period,
+    stage1_n_layers = length(idx1),
+    stage2_n_layers = length(idx2),
+    stage1_file = stage1_file,
+    stage2_file = stage2_file,
+    delta_file = delta_file
+  )
+  
+  message(
+    variable,
+    "计算完成；Stage I层数=", length(idx1),
+    "；Stage II层数=", length(idx2)
+  )
+}
+
+
+# 保存动态变量计算记录
+fwrite(
+  rbindlist(manifest_list),
+  file.path(DIR_TABLE, "Dynamic_variable_manifest.csv"),
+  bom = TRUE
+)
+
+
+# ============================================================
+# 10A. 计算kNDVI共同样本掩膜（不作为模型预测变量）
+#
+# 为保证“包含kNDVI模型”和“剔除kNDVI模型”使用完全相同的
+# 有效像元、训练样本和测试样本，这里仍计算ΔkNDVI的有效性。
+# 注意：kNDVI不加入DYNAMIC_VARS、ALL_VARS或RF模型。
+# ============================================================
+
+message("\n计算kNDVI共同样本筛选掩膜（不进入模型）……")
+
+kndvi_ts <- read_time_stack(
+  file.path(IN_ROOT, "kNDVI"),
+  "kNDVI"
+)
+
+if (kndvi_ts$type != "monthly") {
+  stop("kNDVI共同样本掩膜要求月度数据。")
+}
+
+kndvi_dates <- kndvi_ts$dates
+
+kndvi_expected_dates <- seq(
+  MONTHLY_START,
+  ANALYSIS_END,
+  by = "month"
+)
+
+if (!identical(
+  as.character(kndvi_dates),
+  as.character(kndvi_expected_dates)
+)) {
+  stop(
+    "kNDVI月度数据必须连续覆盖",
+    format(MONTHLY_START, "%Y-%m"), "至",
+    format(ANALYSIS_END, "%Y-%m"),
+    "，以保证两套模型使用相同有效像元。"
+  )
+}
+
+kndvi_r <- align_to_grid(
+  kndvi_ts$raster,
+  method = "bilinear"
+)
+
+kndvi_idx1 <- which(
+  kndvi_dates >= MONTHLY_START &
+    kndvi_dates <= MONTHLY_STAGE1_END
+)
+
+kndvi_idx2 <- which(
+  kndvi_dates >= MONTHLY_STAGE2_START &
+    kndvi_dates <= ANALYSIS_END
+)
+
+kndvi_mean1_mask <- terra::app(
+  kndvi_r[[kndvi_idx1]],
+  fun = safe_mean
+)
+
+kndvi_mean2_mask <- terra::app(
+  kndvi_r[[kndvi_idx2]],
+  fun = safe_mean
+)
+
+kndvi_mask_delta <- kndvi_mean2_mask - kndvi_mean1_mask
+names(kndvi_mask_delta) <- "kNDVI_sample_mask"
+
+write_tif(
+  kndvi_mask_delta,
+  file.path(
+    DIR_DELTA,
+    "kNDVI_sample_mask_only_not_predictor.tif"
+  )
+)
+
+message("kNDVI共同样本掩膜完成；该变量不会进入RF模型。")
+
+
+# ============================================================
+# 11. 读取静态因子
+# ============================================================
+
+static_list <- list()
+
+for (variable in STATIC_VARS) {
+  
+  message("\n读取静态因子：", variable)
+  
+  folder <- file.path(IN_ROOT, variable)
+  
+  fs <- list.files(
+    folder,
+    pattern = "\\.tif(f)?$",
+    full.names = TRUE,
+    recursive = TRUE,
+    ignore.case = TRUE
+  )
+  
+  if (length(fs) == 0) {
+    stop("没有找到静态因子：", variable)
+  }
+  
+  if (length(fs) > 1) {
+    
+    static_candidates <- fs[
+      grepl(
+        "static",
+        basename(fs),
+        ignore.case = TRUE
+      )
+    ]
+    
+    if (length(static_candidates) == 1) {
+      fs <- static_candidates
+    } else {
+      stop(
+        variable,
+        "文件夹有多个TIF，请指定真正的静态栅格：\n",
+        paste(fs, collapse = "\n")
+      )
+    }
+  }
+  
+  r <- terra::rast(fs[1])
+  
+  if (terra::nlyr(r) != 1) {
+    stop(variable, "静态栅格必须是单波段。")
+  }
+  
+  r <- align_to_grid(
+    r,
+    method = "bilinear"
+  )
+  
+  names(r) <- variable
+  
+  static_list[[variable]] <- r
+  
+  write_tif(
+    r,
+    file.path(
+      DIR_STATIC,
+      paste0(variable, "_static.tif")
+    )
+  )
+}
+
+message("\n两个静态因子读取完成。")
+
+
+# ============================================================
+# 12. 重新计算AR(1)阶段均值与差值
+# ============================================================
+
+message("\n开始读取AR1月度序列……")
+
+ar1_ts <- read_time_stack(
+  AR1_DIR,
+  "AR1"
+)
+
+if (ar1_ts$type != "monthly") {
+  stop("AR1数据必须为月度序列。")
+}
+
+ar1_dates <- ar1_ts$dates
+
+# 仅使用2005.01—2022.12
+idx_ar1 <- which(
+  ar1_dates >= AR1_START &
+    ar1_dates <= ANALYSIS_END
+)
+
+actual_dates <- ar1_dates[idx_ar1]
+
+expected_dates <- seq(
+  AR1_START,
+  ANALYSIS_END,
+  by = "month"
+)
+
+if (!identical(
+  as.character(actual_dates),
+  as.character(expected_dates)
+)) {
+  stop(
+    "AR1月度数据不连续或存在缺失月份，",
+    "请检查2005.01—2022.12数据。"
+  )
+}
+
+# 对齐到原10 km网格
+ar1_r <- align_to_grid(
+  ar1_ts$raster[[idx_ar1]],
+  method = "bilinear"
+)
+
+# 第一阶段
+idx1 <- which(
+  actual_dates >= AR1_START &
+    actual_dates <= AR1_STAGE1_END
+)
+
+# 第二阶段
+idx2 <- which(
+  actual_dates >= AR1_STAGE2_START &
+    actual_dates <= ANALYSIS_END
+)
+
+cat("\nAR1第一阶段月份数：", length(idx1), "\n")
+cat("AR1第二阶段月份数：", length(idx2), "\n")
+
+if (length(idx1) != 55) {
+  stop("AR1第一阶段月份数量不是55，请检查。")
+}
+
+if (length(idx2) != 161) {
+  stop("AR1第二阶段月份数量不是161，请检查。")
+}
+
+ar1_mean1 <- terra::app(
+  ar1_r[[idx1]],
+  fun = safe_mean
+)
+
+ar1_mean2 <- terra::app(
+  ar1_r[[idx2]],
+  fun = safe_mean
+)
+
+ar1_change <- ar1_mean2 - ar1_mean1
+
+names(ar1_mean1) <- "AR1_Stage1"
+names(ar1_mean2) <- "AR1_Stage2"
+names(ar1_change) <- "AR1_change"
+
+write_tif(
+  ar1_mean1,
+  file.path(
+    DIR_AR1,
+    "AR1_mean_Stage1_200501_200907.tif"
+  )
+)
+
+write_tif(
+  ar1_mean2,
+  file.path(
+    DIR_AR1,
+    "AR1_mean_Stage2_200908_202212.tif"
+  )
+)
+
+write_tif(
+  ar1_change,
+  file.path(
+    DIR_AR1,
+    "AR1_change_200501_200907_vs_200908_202212.tif"
+  )
+)
+
+
+# ============================================================
+# 13. 组装9个驱动因子
+# ============================================================
+
+# ============================================================
+# 13. 重新组装9个驱动因子
+# 修复：避免do.call(c, list)返回普通list
+# 直接从已经输出的TIF文件读取
+# ============================================================
+
+message("\n重新组装9个驱动因子（不含kNDVI）……")
+
+# 9个驱动因子的实际文件路径
+predictor_files <- c(
+  
+  # 静态因子
+  file.path(
+    DIR_STATIC,
+    "Elevation_static.tif"
+  ),
+  
+  file.path(
+    DIR_STATIC,
+    "CH_static.tif"
+  ),
+  
+  # 动态因子
+  file.path(
+    DIR_DELTA,
+    "SSRD_delta_p2_minus_p1.tif"
+  ),
+  
+  file.path(
+    DIR_DELTA,
+    "MAP_delta_p2_minus_p1.tif"
+  ),
+  
+  file.path(
+    DIR_DELTA,
+    "PDSI_delta_p2_minus_p1.tif"
+  ),
+  
+  file.path(
+    DIR_DELTA,
+    "MAT_delta_p2_minus_p1.tif"
+  ),
+  
+  file.path(
+    DIR_DELTA,
+    "SM_delta_p2_minus_p1.tif"
+  ),
+  
+  file.path(
+    DIR_DELTA,
+    "VPD_delta_p2_minus_p1.tif"
+  ),
+  
+  file.path(
+    DIR_DELTA,
+    "HFP_delta_p2_minus_p1.tif"
+  )
+)
+
+# 检查9个文件是否全部存在
+missing_files <- predictor_files[
+  !file.exists(predictor_files)
+]
+
+if (length(missing_files) > 0) {
+  stop(
+    "以下驱动因子文件不存在：\n",
+    paste(missing_files, collapse = "\n")
+  )
+}
+
+# 直接从TIF文件构建多波段栅格
+predictor_stack <- terra::rast(
+  predictor_files
+)
+
+names(predictor_stack) <- ALL_VARS
+
+# 检查
+cat(
+  "驱动因子数量：",
+  terra::nlyr(predictor_stack),
+  "\n"
+)
+
+print(predictor_stack)
+
+if (terra::nlyr(predictor_stack) != 9) {
+  stop("驱动因子数量不是9！")
+}
+
+# 检查空间一致性
+for (i in seq_len(9)) {
+  
+  if (!terra::compareGeom(
+    predictor_stack[[i]],
+    grid,
+    stopOnError = FALSE
+  )) {
+    
+    stop(
+      "空间网格不一致：",
+      ALL_VARS[i]
+    )
+  }
+}
+
+
+# ============================================================
+# 重新读取群落分类栅格
+# ============================================================
+
+message("正在读取群落分类数据……")
+
+# 检查文件
+if (!file.exists(BIOME_TIF)) {
+  stop("找不到群落分类文件：", BIOME_TIF)
+}
+
+# 读取原始群落分类栅格
+biome_r <- terra::rast(BIOME_TIF)
+
+# 检查波段
+if (terra::nlyr(biome_r) != 1) {
+  stop("群落分类栅格不是单波段！")
+}
+
+# 对齐到原来的10 km模板
+# 分类数据必须使用near，不能使用bilinear
+if (!terra::compareGeom(
+  biome_r,
+  grid,
+  stopOnError = FALSE
+)) {
+  
+  message("正在使用最近邻法对齐群落分类栅格……")
+  
+  biome_r <- terra::project(
+    biome_r,
+    grid,
+    method = "near"
+  )
+}
+
+# 应用原研究区掩膜
+biome_r <- terra::mask(
+  biome_r,
+  roi_mask
+)
+
+names(biome_r) <- "biome_code"
+
+# 检查群落编码
+cat("\n群落分类编码检查：\n")
+
+print(
+  terra::freq(biome_r)
+)
+
+cat("\n群落分类栅格读取完成！\n")
+
+
+# 保存对齐后的群落分类栅格
+biome_aligned_file <- file.path(
+  OUT_ROOT,
+  "BIOME_10km_aligned.tif"
+)
+
+write_tif(
+  biome_r,
+  biome_aligned_file
+)
+
+# AR1差值文件
+ar1_change_file <- file.path(
+  DIR_AR1,
+  "AR1_change_200501_200907_vs_200908_202212.tif"
+)
+
+if (!file.exists(ar1_change_file)) {
+  stop("找不到AR1差值文件！")
+}
+
+# 直接通过文件构建完整模型栅格
+model_files <- c(
+  ar1_change_file,
+  predictor_files,
+  biome_aligned_file
+)
+
+model_stack <- terra::rast(
+  model_files
+)
+
+names(model_stack) <- c(
+  "AR1_change",
+  ALL_VARS,
+  "biome_code"
+)
+
+# 最终检查
+cat("\n完整模型栅格检查：\n")
+
+print(model_stack)
+
+cat(
+  "\n总波段数量：",
+  terra::nlyr(model_stack),
+  "\n"
+)
+
+if (terra::nlyr(model_stack) != 11) {
+  stop("完整模型栅格不是11个波段！")
+}
+
+write_tif(
+  model_stack,
+  file.path(
+    OUT_ROOT,
+    "Complete_RF_SHAP_input_10km.tif"
+  )
+)
+
+message("\n第13部分完成！")
+
+
+names(predictor_stack) <- ALL_VARS
+
+if (terra::nlyr(predictor_stack) != 9) {
+  stop("驱动因子数量不是9，请检查。")
+}
+
+# 检查每个图层的空间几何
+for (i in seq_len(terra::nlyr(predictor_stack))) {
+  
+  if (!terra::compareGeom(
+    predictor_stack[[i]],
+    grid,
+    stopOnError = FALSE
+  )) {
+    stop(names(predictor_stack)[i], "网格不一致。")
+  }
+}
+
+# 读取群落栅格
+biome_r <- terra::rast(BIOME_TIF)
+
+biome_r <- align_to_grid(
+  biome_r,
+  method = "near"
+)
+
+if (terra::nlyr(biome_r) != 1) {
+  stop("群落分类必须为单波段。")
+}
+
+names(biome_r) <- "biome_code"
+
+# 完整模型栅格栈
+model_stack <- c(
+  ar1_change,
+  predictor_stack,
+  biome_r
+)
+
+expected_names <- c(
+  "AR1_change",
+  ALL_VARS,
+  "biome_code"
+)
+
+names(model_stack) <- expected_names
+
+if (terra::nlyr(model_stack) != 11) {
+  stop("最终模型栅格层数不是11。")
+}
+
+write_tif(
+  model_stack,
+  file.path(
+    OUT_ROOT,
+    "Complete_RF_SHAP_input_10km.tif"
+  )
+)
+
+
+# ============================================================
+# 14. 提取数据表与有效像元检查
+# ============================================================
+
+message("\n提取模型数据……")
+
+# 临时将kNDVI有效性栅格加入提取栈，仅用于与全因子模型保持同一像元样本。
+# kNDVI不属于model_stack的预测变量，也不会进入model_data。
+model_stack_for_extract <- c(
+  model_stack,
+  kndvi_mask_delta
+)
+
+names(model_stack_for_extract) <- c(
+  names(model_stack),
+  "kNDVI_sample_mask"
+)
+
+dt <- as.data.table(
+  terra::as.data.frame(
+    model_stack_for_extract,
+    cells = TRUE,
+    na.rm = FALSE
+  )
+)
+
+required_columns <- c(
+  "AR1_change",
+  ALL_VARS,
+  "biome_code"
+)
+
+# 模型自身变量必须完整，同时要求ΔkNDVI有效，确保两模型像元完全一致。
+valid <- Reduce(
+  `&`,
+  lapply(
+    required_columns,
+    function(nm) is.finite(dt[[nm]])
+  )
+)
+
+valid <- valid & is.finite(dt[["kNDVI_sample_mask"]])
+
+valid_dt <- dt[valid]
+
+# 删除仅用于筛选的kNDVI字段，确保它不会进入后续模型数据。
+valid_dt[, kNDVI_sample_mask := NULL]
+
+# 群落代码
+if (any(
+  abs(
+    valid_dt$biome_code -
+    round(valid_dt$biome_code)
+  ) > 1e-6
+)) {
+  stop("群落编码存在非整数。")
+}
+
+valid_dt[, biome_code := as.integer(round(biome_code))]
+
+# 排除BoCF，保留原来的8个群落
+valid_dt <- valid_dt[
+  biome_code %in% as.integer(names(BIOME_MAP))
+]
+
+valid_dt[
+  ,
+  biome := unname(
+    BIOME_MAP[as.character(biome_code)]
+  )
+]
+
+if (nrow(valid_dt) == 0) {
+  stop("完整有效像元数量为0。")
+}
+
+cat("\n完整有效像元数：", nrow(valid_dt), "\n")
+
+# 各群落样本数
+biome_counts <- valid_dt[
+  ,
+  .(n_pixels = .N),
+  by = .(biome_code, biome)
+]
+
+setorder(biome_counts, biome_code)
+
+print(biome_counts)
+
+fwrite(
+  biome_counts,
+  file.path(DIR_TABLE, "Biome_pixel_counts.csv"),
+  bom = TRUE
+)
+
+# 保存完整模型数据
+fwrite(
+  valid_dt,
+  file.path(DIR_TABLE, "Complete_model_data.csv"),
+  bom = TRUE
+)
+
+# 保存各因子有效像元统计
+validity <- rbindlist(
+  lapply(
+    required_columns,
+    function(nm) {
+      
+      v <- dt[[nm]]
+      
+      data.table(
+        variable = nm,
+        valid_pixels = sum(is.finite(v)),
+        min = if (any(is.finite(v))) {
+          min(v, na.rm = TRUE)
+        } else {
+          NA_real_
+        },
+        max = if (any(is.finite(v))) {
+          max(v, na.rm = TRUE)
+        } else {
+          NA_real_
+        }
+      )
+    }
+  )
+)
+
+fwrite(
+  validity,
+  file.path(DIR_TABLE, "Raster_validity_check.csv"),
+  bom = TRUE
+)
+
+
+# ============================================================
+# 15. 随机森林预测与评价函数
+# ============================================================
+
+predict_rf <- function(object, newdata) {
+  
+  as.numeric(
+    predict(
+      object,
+      data = as.data.frame(newdata)
+    )$predictions
+  )
+}
+
+
+model_metrics <- function(observed, predicted) {
+  
+  den <- sum(
+    (observed - mean(observed))^2
+  )
+  
+  data.frame(
+    RMSE = sqrt(
+      mean((observed - predicted)^2)
+    ),
+    MAE = mean(
+      abs(observed - predicted)
+    ),
+    R2 = if (den > 0) {
+      1 - sum((observed - predicted)^2) / den
+    } else {
+      NA_real_
+    }
+  )
+}
+
+
+# ============================================================
+# 16. 蒙特卡洛排列SHAP
+# 沿用原来的方法
+# ============================================================
+
+calculate_shap <- function(
+    object,
+    background,
+    newdata,
+    nsim = 64,
+    seed = 2025
+) {
+  
+  background <- as.data.frame(background)
+  newdata <- as.data.frame(newdata)
+  
+  feature_names <- names(newdata)
+  
+  background <- background[
+    ,
+    feature_names,
+    drop = FALSE
+  ]
+  
+  n <- nrow(newdata)
+  p <- ncol(newdata)
+  nb <- nrow(background)
+  
+  set.seed(seed)
+  
+  shap_values <- matrix(
+    0,
+    nrow = n,
+    ncol = p,
+    dimnames = list(NULL, feature_names)
+  )
+  
+  baseline <- mean(
+    predict_rf(object, background)
+  )
+  
+  sampled_baseline <- numeric(n)
+  
+  pb <- txtProgressBar(
+    min = 0,
+    max = nsim,
+    style = 3
+  )
+  
+  on.exit(close(pb))
+  
+  for (s in seq_len(nsim)) {
+    
+    background_id <- sample.int(
+      nb,
+      size = n,
+      replace = TRUE
+    )
+    
+    working_data <- background[
+      background_id,
+      ,
+      drop = FALSE
+    ]
+    
+    previous_prediction <- predict_rf(
+      object,
+      working_data
+    )
+    
+    sampled_baseline <- sampled_baseline +
+      previous_prediction / nsim
+    
+    feature_order <- sample.int(p)
+    
+    for (j in feature_order) {
+      
+      working_data[[j]] <- newdata[[j]]
+      
+      current_prediction <- predict_rf(
+        object,
+        working_data
+      )
+      
+      shap_values[, j] <- shap_values[, j] +
+        (
+          current_prediction -
+            previous_prediction
+        ) / nsim
+      
+      previous_prediction <- current_prediction
+    }
+    
+    setTxtProgressBar(pb, s)
+  }
+  
+  predicted <- predict_rf(
+    object,
+    newdata
+  )
+  
+  attr(shap_values, "baseline") <- baseline
+  
+  attr(
+    shap_values,
+    "sampled_baseline"
+  ) <- sampled_baseline
+  
+  attr(
+    shap_values,
+    "additivity_error"
+  ) <- predicted -
+    baseline -
+    rowSums(shap_values)
+  
+  shap_values
+}
+
+
+# ============================================================
+# 17. SHAP散点图函数
+# ============================================================
+
+make_dependence_plot <- function(
+    x,
+    shap,
+    feature,
+    panel_label
+) {
+  
+  plot_data <- data.frame(
+    x = as.numeric(x),
+    shap = as.numeric(shap)
+  )
+  
+  plot_data <- plot_data[
+    is.finite(plot_data$x) &
+      is.finite(plot_data$shap),
+  ]
+  
+  xlab <- FEATURE_LABELS[feature]
+  
+  if (is.na(xlab)) {
+    xlab <- feature
+  }
+  
+  # 小样本时使用线性拟合
+  smooth_method <- if (
+    nrow(plot_data) >= 30 &&
+    length(unique(plot_data$x)) >= 5
+  ) {
+    "loess"
+  } else {
+    "lm"
+  }
+  
+  p <- ggplot(
+    plot_data,
+    aes(x = x, y = shap)
+  ) +
+    
+    geom_point(
+      size = 0.65,
+      alpha = 0.35,
+      colour = "#263B78"
+    ) +
+    
+    geom_smooth(
+      method = smooth_method,
+      formula = y ~ x,
+      se = TRUE,
+      level = 0.95,
+      span = 0.6,
+      colour = "#2442D6",
+      fill = "grey75",
+      size = 0.8
+    ) +
+    
+    geom_hline(
+      yintercept = 0,
+      linetype = "dashed",
+      colour = "grey45",
+      size = 0.35
+    ) +
+    
+    labs(
+      title = panel_label,
+      x = xlab,
+      y = "SHAP value (Delta AR(1))"
+    ) +
+    
+    theme_classic(
+      base_size = 11
+    ) +
+    
+    theme(
+      text = element_text(
+        colour = "black"
+      ),
+      
+      plot.title = element_text(
+        hjust = 0,
+        face = "bold",
+        size = 11
+      ),
+      
+      axis.title = element_text(
+        face = "bold",
+        size = 10
+      ),
+      
+      axis.text = element_text(
+        colour = "black",
+        size = 9
+      ),
+      
+      axis.line = element_line(
+        colour = "black",
+        size = 0.6
+      ),
+      
+      panel.grid = element_blank(),
+      
+      plot.margin = margin(
+        4, 5, 4, 5
+      )
+    )
+  
+  p
+}
+
+
+# ============================================================
+# 18. 各群落独立随机森林 + SHAP
+# ============================================================
+
+importance_list <- list()
+performance_list <- list()
+diagnostics_list <- list()
+top4_list <- list()
+biome_plot_list <- list()
+
+for (i in seq_along(BIOME_MAP)) {
+  
+  code_i <- as.integer(names(BIOME_MAP)[i])
+  
+  biome_name <- unname(BIOME_MAP[i])
+  
+  message(
+    "\n\n======================================",
+    "\n群落：", biome_name,
+    "\n进度：", i, "/", length(BIOME_MAP),
+    "\n======================================"
+  )
+  
+  # 提取当前群落
+  group_dt <- valid_dt[
+    biome_code == code_i
+  ]
+  
+  n_group <- nrow(group_dt)
+  
+  cat("当前群落像元：", n_group, "\n")
+  
+  if (n_group < MIN_BIOME_N) {
+    
+    warning(
+      biome_name,
+      "有效像元不足，跳过。"
+    )
+    
+    next
+  }
+  
+  set.seed(SEED + code_i)
+  
+  # 模型样本
+  if (n_group > MAX_MODEL_N) {
+    
+    group_dt <- group_dt[
+      sample.int(n_group, MAX_MODEL_N)
+    ]
+  }
+  
+  model_data <- as.data.frame(
+    group_dt[
+      ,
+      c("AR1_change", ALL_VARS),
+      with = FALSE
+    ]
+  )
+  
+  names(model_data)[1] <- "y"
+  
+  # 80%训练、20%测试
+  train_id <- sample.int(
+    nrow(model_data),
+    size = floor(0.8 * nrow(model_data))
+  )
+  
+  train_data <- model_data[
+    train_id,
+    ,
+    drop = FALSE
+  ]
+  
+  test_data <- model_data[
+    -train_id,
+    ,
+    drop = FALSE
+  ]
+  
+  # 排除训练集常数因子
+  used_features <- ALL_VARS[
+    vapply(
+      train_data[ALL_VARS],
+      function(x) length(unique(x)) > 1,
+      logical(1)
+    )
+  ]
+  
+  if (length(used_features) < 2) {
+    warning(biome_name, "有效变量不足2个。")
+    next
+  }
+  
+  # 随机森林
+  message("训练随机森林……")
+  
+  rf_i <- ranger::ranger(
+    x = train_data[
+      ,
+      used_features,
+      drop = FALSE
+    ],
+    
+    y = train_data$y,
+    
+    num.trees = N_TREES,
+    
+    mtry = max(
+      1,
+      floor(sqrt(length(used_features)))
+    ),
+    
+    min.node.size = 5,
+    
+    importance = "none",
+    
+    seed = SEED + code_i
+  )
+  
+  # 模型预测
+  pred_train <- predict_rf(
+    rf_i,
+    train_data[used_features]
+  )
+  
+  pred_test <- predict_rf(
+    rf_i,
+    test_data[used_features]
+  )
+  
+  # 模型评价
+  performance_i <- rbind(
+    cbind(
+      data.frame(
+        biome = biome_name,
+        set = "train",
+        n = nrow(train_data)
+      ),
+      model_metrics(
+        train_data$y,
+        pred_train
+      )
+    ),
+    
+    cbind(
+      data.frame(
+        biome = biome_name,
+        set = "test",
+        n = nrow(test_data)
+      ),
+      model_metrics(
+        test_data$y,
+        pred_test
+      )
+    )
+  )
+  
+  performance_list[[biome_name]] <- performance_i
+  
+  print(performance_i)
+  
+  # SHAP背景集
+  bg_id <- sample.int(
+    nrow(train_data),
+    min(BACKGROUND_N, nrow(train_data))
+  )
+  
+  background_i <- train_data[
+    bg_id,
+    used_features,
+    drop = FALSE
+  ]
+  
+  # SHAP解释样本
+  shap_id <- sample.int(
+    nrow(model_data),
+    min(MAX_SHAP_N, nrow(model_data))
+  )
+  
+  X_shap_i <- model_data[
+    shap_id,
+    used_features,
+    drop = FALSE
+  ]
+  
+  message(
+    "计算SHAP：",
+    nrow(X_shap_i),
+    "个样本；模拟次数：",
+    SHAP_NSIM
+  )
+  
+  shap_i <- calculate_shap(
+    object = rf_i,
+    background = background_i,
+    newdata = X_shap_i,
+    nsim = SHAP_NSIM,
+    seed = SEED + 1000 + code_i
+  )
+  
+  baseline_i <- attr(shap_i, "baseline")
+  
+  additivity_error_i <- attr(
+    shap_i,
+    "additivity_error"
+  )
+  
+  # SHAP重要性
+  importance_i <- data.table(
+    biome = biome_name,
+    feature = used_features,
+    
+    mean_abs_shap = colMeans(
+      abs(shap_i)
+    ),
+    
+    n_shap = nrow(shap_i)
+  )
+  
+  setorder(
+    importance_i,
+    -mean_abs_shap
+  )
+  
+  importance_i[
+    ,
+    relative_importance_pct :=
+      mean_abs_shap /
+      sum(mean_abs_shap) * 100
+  ]
+  
+  importance_i[
+    ,
+    rank := seq_len(.N)
+  ]
+  
+  importance_list[[biome_name]] <- importance_i
+  
+  # 自动选择前4个变量
+  top_features <- importance_i$feature[
+    seq_len(min(TOP_N, nrow(importance_i)))
+  ]
+  
+  top4_i <- importance_i[
+    feature %in% top_features
+  ]
+  
+  top4_list[[biome_name]] <- top4_i
+  
+  cat("\n", biome_name, "前4个主导因子：\n")
+  print(top4_i)
+  
+  # 保存重要性
+  fwrite(
+    importance_i,
+    file.path(
+      DIR_TABLE,
+      paste0(biome_name, "_SHAP_importance.csv")
+    ),
+    bom = TRUE
+  )
+  
+  # 保存SHAP样本表
+  shap_table <- as.data.table(shap_i)
+  
+  setnames(
+    shap_table,
+    used_features,
+    paste0("SHAP_", used_features)
+  )
+  
+  sample_table <- cbind(
+    data.table(
+      cell = group_dt$cell[shap_id],
+      biome = biome_name,
+      observed_delta_AR1 = model_data$y[shap_id],
+      predicted_delta_AR1 = predict_rf(rf_i, X_shap_i),
+      additivity_error = additivity_error_i
+    ),
+    
+    as.data.table(X_shap_i),
+    
+    shap_table
+  )
+  
+  fwrite(
+    sample_table,
+    file.path(
+      DIR_TABLE,
+      paste0(biome_name, "_SHAP_samples.csv")
+    ),
+    bom = TRUE
+  )
+  
+  # 保存模型
+  saveRDS(
+    list(
+      biome = biome_name,
+      biome_code = code_i,
+      response = "AR1_change",
+      model = rf_i,
+      performance = performance_i,
+      X_shap = X_shap_i,
+      shap = shap_i,
+      importance = importance_i,
+      top4 = top4_i,
+      baseline = baseline_i,
+      additivity_error = additivity_error_i,
+      used_features = used_features,
+      background = background_i
+    ),
+    
+    file.path(
+      DIR_MODEL,
+      paste0(biome_name, "_RF_SHAP.rds")
+    )
+  )
+  
+  # ==========================================================
+  # 当前群落前4个SHAP散点图
+  # ==========================================================
+  
+  dep_plots <- list()
+  
+  for (j in seq_along(top_features)) {
+    
+    feature_j <- top_features[j]
+    
+    dep_plots[[j]] <- make_dependence_plot(
+      x = X_shap_i[[feature_j]],
+      
+      shap = shap_i[, feature_j],
+      
+      feature = feature_j,
+      
+      panel_label = paste0(
+        "(", letters[j], ")"
+      )
+    )
+  }
+  
+  # ==========================================================
+  # 每个群落4张SHAP图组合，并添加群落名称
+  # ==========================================================
+
+  # 组合4张驱动因子散点图
+  p_biome_body <- cowplot::plot_grid(
+    plotlist = dep_plots,
+    ncol = 1,
+    align = "v"
+  )
+
+  # 创建群落标题
+  p_biome_title <- cowplot::ggdraw() +
+    cowplot::draw_label(
+      biome_name,
+      x = 0.5,
+      y = 0.5,
+      hjust = 0.5,
+      vjust = 0.5,
+      fontface = "bold",
+      size = 13
+    )
+
+  # 群落标题置于4张散点图上方
+  p_biome <- cowplot::plot_grid(
+    p_biome_title,
+    p_biome_body,
+    ncol = 1,
+    rel_heights = c(0.08, 1)
+  )
+
+  # 保存群落绘图对象
+  biome_plot_list[[biome_name]] <- p_biome
+  
+  # 每个群落单独输出
+  ggsave(
+    filename = file.path(
+      DIR_FIG,
+      paste0(biome_name, "_Top4_SHAP_scatter.png")
+    ),
+    
+    plot = p_biome,
+    
+    width = 5.5,
+    height = 9,
+    
+    dpi = 600,
+    bg = "white"
+  )
+  
+  ggsave(
+    filename = file.path(
+      DIR_FIG,
+      paste0(biome_name, "_Top4_SHAP_scatter.pdf")
+    ),
+    
+    plot = p_biome,
+    
+    width = 5.5,
+    height = 9
+  )
+  
+  # SHAP诊断
+  diagnostics_list[[biome_name]] <- data.table(
+    biome = biome_name,
+    n_pixels = n_group,
+    n_background = nrow(background_i),
+    n_shap = nrow(shap_i),
+    nsim = SHAP_NSIM,
+    mean_abs_additivity_error = mean(
+      abs(additivity_error_i)
+    ),
+    max_abs_additivity_error = max(
+      abs(additivity_error_i)
+    )
+  )
+  
+  message("\n", biome_name, "全部完成。")
+}
+
+
+# ============================================================
+# 19. 汇总所有群落结果
+# ============================================================
+
+if (length(importance_list) == 0) {
+  stop("没有任何群落成功完成SHAP分析。")
+}
+
+all_importance <- rbindlist(
+  importance_list,
+  fill = TRUE
+)
+
+all_performance <- rbindlist(
+  performance_list,
+  fill = TRUE
+)
+
+all_top4 <- rbindlist(
+  top4_list,
+  fill = TRUE
+)
+
+all_diagnostics <- rbindlist(
+  diagnostics_list,
+  fill = TRUE
+)
+
+fwrite(
+  all_importance,
+  file.path(
+    DIR_TABLE,
+    "All_biomes_SHAP_importance.csv"
+  ),
+  bom = TRUE
+)
+
+fwrite(
+  all_performance,
+  file.path(
+    DIR_TABLE,
+    "All_biomes_RF_performance.csv"
+  ),
+  bom = TRUE
+)
+
+fwrite(
+  all_top4,
+  file.path(
+    DIR_TABLE,
+    "All_biomes_Top4_drivers.csv"
+  ),
+  bom = TRUE
+)
+
+fwrite(
+  all_diagnostics,
+  file.path(
+    DIR_TABLE,
+    "All_biomes_SHAP_diagnostics.csv"
+  ),
+  bom = TRUE
+)
+
+
+# ============================================================
+# 20. 8个群落组合图
+# 4列 × 2行，每个群落4个散点图
+# ============================================================
+
+ordered_plots <- biome_plot_list[
+  BIOME_ORDER[
+    BIOME_ORDER %in% names(biome_plot_list)
+  ]
+]
+
+if (length(ordered_plots) == 0) {
+  stop("没有可组合的群落图。")
+}
+
+combined_plot <- cowplot::plot_grid(
+  plotlist = ordered_plots,
+  ncol = 4,
+  align = "hv"
+)
+
+ggsave(
+  filename = file.path(
+    DIR_FIG,
+    "All_8_biomes_Top4_SHAP_scatter.png"
+  ),
+  
+  plot = combined_plot,
+  
+  width = 16,
+  height = 22,
+  
+  dpi = 600,
+  bg = "white"
+)
+
+ggsave(
+  filename = file.path(
+    DIR_FIG,
+    "All_8_biomes_Top4_SHAP_scatter.pdf"
+  ),
+  
+  plot = combined_plot,
+  
+  width = 16,
+  height = 22
+)
+
+
+# ============================================================
+# 21. 保存所有结果对象与运行环境
+# ============================================================
+
+saveRDS(
+  list(
+    importance = all_importance,
+    performance = all_performance,
+    top4 = all_top4,
+    diagnostics = all_diagnostics,
+    plots = biome_plot_list,
+    combined_plot = combined_plot
+  ),
+  
+  file.path(
+    OUT_ROOT,
+    "All_biomes_final_results.rds"
+  )
+)
+
+writeLines(
+  capture.output(sessionInfo()),
+  file.path(
+    OUT_ROOT,
+    "R_sessionInfo.txt"
+  )
+)
+
+
+# ============================================================
+# 22. 完成
+# ============================================================
+
+cat("\n")
+cat("============================================\n")
+cat("全部驱动因子分析完成！\n")
+cat("============================================\n")
+
+cat(
+  "输出根目录：\n",
+  OUT_ROOT,
+  "\n\n"
+)
+
+cat(
+  "成功分析群落：",
+  paste(names(biome_plot_list), collapse = ", "),
+  "\n\n"
+)
+
+cat(
+  "最终组合图：\n",
+  file.path(
+    DIR_FIG,
+    "All_8_biomes_Top4_SHAP_scatter.png"
+  ),
+  "\n"
+)
+
+cat("============================================\n")
+
+print(combined_plot)
