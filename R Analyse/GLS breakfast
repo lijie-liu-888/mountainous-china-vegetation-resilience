@@ -1,0 +1,360 @@
+
+
+# -------------------------
+# 公共参数
+# -------------------------
+
+BREAK_DATE <- as.Date("2009-07-01")
+
+BLOCK_LENGTHS <- c(12, 24, 36)
+
+BOOT_N <- 2000
+
+
+# -------------------------
+# 读取月度AR(1)数据
+# -------------------------
+
+read_ar1_data <- function() {
+
+  cat("请选择区域平均AR(1)月度CSV文件\n")
+
+  f <- file.choose()
+
+  d <- read.csv(
+    f,
+    stringsAsFactors = FALSE,
+    check.names = FALSE,
+    fileEncoding = "UTF-8-BOM"
+  )
+
+  # 日期列识别
+  date_candidates <- c(
+    "Date", "date", "Month", "month",
+    "年月", "月份", "time", "Time"
+  )
+
+  date_col <- intersect(date_candidates, names(d))
+
+  if (length(date_col) == 0) {
+    date_col <- names(d)[1]
+  } else {
+    date_col <- date_col[1]
+  }
+
+  # AR1数值列识别
+  value_candidates <- c(
+    "AR1", "mean_AR1", "Mean_AR1",
+    "Regional_mean_AR1",
+    "AR1_mean", "Mean", "mean", "value"
+  )
+
+  value_col <- intersect(value_candidates, names(d))
+
+  if (length(value_col) == 0) {
+
+    numeric_cols <- names(d)[
+      vapply(d, is.numeric, logical(1))
+    ]
+
+    numeric_cols <- setdiff(numeric_cols, date_col)
+
+    if (length(numeric_cols) != 1) {
+      stop(
+        "无法自动识别AR1数值列，请检查CSV字段。"
+      )
+    }
+
+    value_col <- numeric_cols[1]
+
+  } else {
+
+    value_col <- value_col[1]
+
+  }
+
+  # 日期转换
+  z <- trimws(as.character(d[[date_col]]))
+  z <- gsub("[./]", "-", z)
+
+  dates <- rep(as.Date(NA), length(z))
+
+  # YYYYMM
+  ix <- grepl("^[0-9]{6}$", z)
+
+  dates[ix] <- as.Date(
+    paste0(
+      substr(z[ix], 1, 4), "-",
+      substr(z[ix], 5, 6), "-01"
+    )
+  )
+
+  # YYYY-MM
+  ix <- is.na(dates) &
+    grepl("^[0-9]{4}-[0-9]{1,2}$", z)
+
+  dates[ix] <- as.Date(
+    paste0(z[ix], "-01")
+  )
+
+  # YYYY-MM-DD
+  ix <- is.na(dates) &
+    grepl(
+      "^[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}$",
+      z
+    )
+
+  dates[ix] <- as.Date(z[ix])
+
+  dates <- as.Date(
+    format(dates, "%Y-%m-01")
+  )
+
+  dat <- data.frame(
+    Date = dates,
+    AR1 = suppressWarnings(
+      as.numeric(d[[value_col]])
+    )
+  )
+
+  dat <- dat[complete.cases(dat), ]
+
+  dat <- dat[order(dat$Date), ]
+
+  dat <- dat[!duplicated(dat$Date), ]
+
+  if (nrow(dat) < 60) {
+    stop("有效AR1月度数据不足60条。")
+  }
+
+  dat$index <- seq_len(nrow(dat))
+
+  ym <- as.integer(format(dat$Date, "%Y")) * 12 +
+    as.integer(format(dat$Date, "%m"))
+
+  if (any(diff(ym) != 1)) {
+    stop("月度序列存在缺月，请检查数据。")
+  }
+
+  return(dat)
+
+}
+
+
+# -------------------------
+# 输出目录
+# -------------------------
+
+get_output_dir <- function() {
+
+  desktop <- file.path(
+    Sys.getenv("USERPROFILE"),
+    "Desktop"
+  )
+
+  if (!dir.exists(desktop)) {
+    desktop <- path.expand("~/Desktop")
+  }
+
+  out <- file.path(
+    desktop,
+    "JEMA断点返修资料",
+    "中文资料包",
+    "04_断点分析结果"
+  )
+
+  dir.create(
+    out,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+
+  return(out)
+
+}
+
+
+
+
+# 04 GLS分段趋势分析
+# 最终断点：2009年7月
+# GLS误差结构：AR(1)
+
+if (!requireNamespace("nlme", quietly = TRUE)) {
+  install.packages("nlme")
+}
+
+dat <- read_ar1_data()
+
+out <- get_output_dir()
+
+k <- which(dat$Date == BREAK_DATE)
+
+if (length(k) != 1) {
+  stop("没有找到2009-07，请检查输入数据日期。")
+}
+
+dat$time <- dat$index
+
+dat$time_after <- pmax(
+  0,
+  dat$index - k
+)
+
+# 无断点模型
+
+m0 <- nlme::gls(
+  AR1 ~ time,
+  data = dat,
+  correlation = nlme::corAR1(form = ~ time),
+  method = "ML"
+)
+
+# 分段趋势模型
+
+m1 <- nlme::gls(
+  AR1 ~ time + time_after,
+  data = dat,
+  correlation = nlme::corAR1(form = ~ time),
+  method = "ML"
+)
+
+# 计算断点前后斜率
+
+b <- coef(m1)
+
+V <- vcov(m1)
+
+get_slope <- function(L, estimate, label) {
+
+  se <- sqrt(
+    as.numeric(
+      t(L) %*%
+        V[names(L), names(L), drop = FALSE] %*%
+        L
+    )
+  )
+
+  z <- estimate / se
+
+  data.frame(
+    Period = label,
+    Slope = estimate,
+    SE = se,
+    CI_lower = estimate - 1.96 * se,
+    CI_upper = estimate + 1.96 * se,
+    P_value = 2 * pnorm(abs(z), lower.tail = FALSE)
+  )
+
+}
+
+before <- get_slope(
+  c(time = 1, time_after = 0),
+  unname(b["time"]),
+  "Before July 2009"
+)
+
+after <- get_slope(
+  c(time = 1, time_after = 1),
+  unname(b["time"] + b["time_after"]),
+  "After July 2009"
+)
+
+results <- rbind(before, after)
+
+# 保存斜率结果
+
+write.csv(
+  results,
+  file.path(out, "04_GLS分段趋势结果.csv"),
+  row.names = FALSE,
+  fileEncoding = "UTF-8"
+)
+
+# 保存模型比较
+
+capture.output(
+  summary(m0),
+  summary(m1),
+  anova(m0, m1),
+  file = file.path(out, "04_GLS模型比较.txt")
+)
+
+saveRDS(
+  list(
+    no_break = m0,
+    segmented = m1
+  ),
+  file.path(out, "04_GLS模型对象.rds")
+)
+
+# ============================================================
+# GLS绘图部分：完整代码，不要拆开运行
+# ============================================================
+
+png(
+  filename = file.path(out, "04_GLS分段趋势图.png"),
+  width = 1800,
+  height = 1000,
+  res = 150
+)
+
+plot(
+  x = dat$Date,
+  y = dat$AR1,
+  type = "l",
+  col = "grey40",
+  lwd = 1.2,
+  xlab = "Year",
+  ylab = "Regional mean AR(1)",
+  main = "GLS segmented trend analysis"
+)
+
+lines(
+  x = dat$Date,
+  y = as.numeric(fitted(m0)),
+  lty = 2,
+  lwd = 2
+)
+
+lines(
+  x = dat$Date,
+  y = as.numeric(fitted(m1)),
+  lty = 1,
+  lwd = 2
+)
+
+abline(
+  v = as.Date("2009-07-01"),
+  col = "red",
+  lty = 2,
+  lwd = 2
+)
+
+legend(
+  x = "topleft",
+  legend = c(
+    "Observed AR(1)",
+    "No-break GLS",
+    "Segmented GLS",
+    "July 2009 breakpoint"
+  ),
+  col = c(
+    "grey40",
+    "black",
+    "black",
+    "red"
+  ),
+  lty = c(1, 2, 1, 2),
+  bty = "n"
+)
+
+dev.off()
+
+cat("\nGLS分析完成！\n")
+
+print(results)
+
+print(anova(m0, m1))
+
+
