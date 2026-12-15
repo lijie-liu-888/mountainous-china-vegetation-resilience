@@ -1,287 +1,795 @@
 # ============================================================
-# Reproducible RF + Monte-Carlo permutation SHAP
-# Input: one row per 10-km grid cell in RF_input_10km.csv
-#
-# Required columns:
-#   grid_id, AR1_change, biome_code,
-#   Elevation, CH, SSRD, MAP, PDSI, MAT, SM, VPD, HFP
-#
-# Predictor convention from archived scripts:
-#   Elevation and CH = static values
-#   SSRD, MAP, PDSI, MAT, SM, VPD, HFP = Stage II minus Stage I
-#
-# IMPORTANT:
-# The archived scripts use fixed ranger settings (mtry=sqrt(p),
-# min.node.size=5, 1000 trees). They do NOT contain a hyperparameter
-# grid search. Do not describe them as tuned unless a separate tuning
-# script/results are added and the models are rerun.
+# 全研究区RF–SHAP两联成果图：最终归档整合版（2026-10-31）
+# 完整流程：栅格读取→完整像元筛选→80/20划分→RF→MC SHAP→两联图。
+# MODE="replot"：读取已保存结果，只重绘（默认，避免重复计算）。
+# MODE="full"：从原始栅格完整计算。H盘路径在run_full_analysis开头。
+# 排序及左图柱长：全研究区解释样本mean(abs(SHAP))，不转换百分比。
+# 动态变量：后期均值减前期均值；Elevation/CH：用户确认的静态原值。
+# SHAP为模型贡献，正值提高预测ΔAR1；不能直接解释为因果效应。
+# 最终样式：橙色柱、黑棕金蜂群、全部英文数字粗体、竖直实心箭头。
+# 输出：PNG600dpi、PDF、模型与SHAP RDS、逐样本表、重要性表。
+# 此环境没有R及用户H盘数据；整合代码未在用户数据上重新执行。
 # ============================================================
-
-options(repos = c(CRAN = "https://cloud.r-project.org"))
-pkgs <- c("data.table", "ranger")
-miss <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly = TRUE)]
-if (length(miss)) install.packages(miss, dependencies = TRUE)
+MODE <- "replot"  # 完整重算时改成 "full"
+options(repos=c(CRAN="https://cloud.r-project.org"))
+need <- c("terra","data.table","ranger","ggplot2","ggbeeswarm","cowplot","scales")
+miss <- setdiff(need, rownames(installed.packages()))
+if(length(miss)) install.packages(miss, dependencies=NA)
 suppressPackageStartupMessages({
-  library(data.table)
-  library(ranger)
+ library(terra); library(data.table); library(ranger); library(ggplot2)
+ library(ggbeeswarm); library(cowplot); library(scales)
 })
 
-# ---------- EDIT PATHS ----------
-INPUT_CSV <- "D:/JEM_reproducibility/RF_input_10km.csv"
-OUT_DIR <- "D:/JEM_reproducibility/RF_SHAP_outputs"
-dir.create(OUT_DIR, recursive = TRUE, showWarnings = FALSE)
+run_full_analysis <- function() {
+set.seed(20251113)
+terraOptions(progress = 1)
 
-# ---------- Archived analysis settings ----------
-SEED <- 2025L
-N_TREES <- 1000L
-MAX_MODEL_N <- 200000L
-MAX_SHAP_N <- 3000L
-BACKGROUND_N <- 500L
-SHAP_NSIM <- 64L
-MIN_BIOME_N <- 100L
+# ===================== 1 路径与参数 =====================
+# 本版以原始整体区域RF-SHAP代码为母版：
+# 保留随机80:20、RF、Monte Carlo SHAP及原图形方法；
+# 仅更新新断点数据输入，并剔除kNDVI预测变量。
 
-# Eight biome codes used in biome-specific RF/SHAP.
-biome_map <- c(
-  "1"  = "TrMBF",
-  "4"  = "TeBF",
-  "5"  = "TeCF",
-  "8"  = "TeGSS",
-  "9"  = "TeSS",
-  "10" = "MGS",
-  "11" = "TUN",
-  "13" = "DXS"
+DATA_ROOT <- "H:/photo data/西南地区森林韧性数据/200907_不含kNDVI_月度版"
+
+AR1_DIR     <- file.path(DATA_ROOT, "01_AR1阶段均值")
+DYNAMIC_DIR <- file.path(DATA_ROOT, "03_驱动因子差值")
+STATIC_DIR  <- file.path(DATA_ROOT, "04_静态因子")
+
+TEMPLATE <- file.path(DATA_ROOT, "Complete_RF_SHAP_input_10km.tif")
+BIOME_MASK_TIF <- file.path(DATA_ROOT, "BIOME_10km_aligned.tif")
+
+# 该掩膜仅用于沿用原kNDVI分析的共同样本范围，不作为预测变量。
+KNDVI_SAMPLE_MASK_TIF <- file.path(
+  DYNAMIC_DIR,
+  "kNDVI_sample_mask_only_not_predictor.tif"
 )
 
-static_vars <- c("Elevation", "CH")
-dynamic_vars <- c("SSRD", "MAP", "PDSI", "MAT", "SM", "VPD", "HFP")
-all_vars <- c(static_vars, dynamic_vars)
+# 新分析结果输出位置
+OUT_PARENT <- file.path(DATA_ROOT, "05_RF_SHAP模型")
+OUT_DIR <- file.path(
+  OUT_PARENT,
+  paste0("Whole_region_RF_SHAP_random8020_", format(Sys.time(), "%Y%m%d_%H%M%S"))
+)
+dir.create(OUT_DIR, recursive = TRUE, showWarnings = FALSE)
+message("全研究区输出目录：", OUT_DIR)
 
-dt <- data.table::fread(INPUT_CSV)
-required <- c("grid_id", "AR1_change", "biome_code", all_vars)
-missing_cols <- setdiff(required, names(dt))
-if (length(missing_cols)) stop("Missing columns: ", paste(missing_cols, collapse = ", "))
+# 静态变量：保持原始值
+vars_static <- c("Elevation", "CH")
 
-dt <- dt[complete.cases(dt[, ..required])]
-dt[, biome_code := as.integer(biome_code)]
-dt <- dt[biome_code %in% as.integer(names(biome_map))]
-dt[, biome := unname(biome_map[as.character(biome_code)])]
-dt[, y := as.numeric(AR1_change)]
+# 动态变量：读取新断点阶段差值；剔除kNDVI
+vars_dynamic <- c("SSRD", "MAP", "PDSI", "MAT", "SM", "VPD", "HFP")
 
-predict_rf <- function(object, newdata) {
-  as.numeric(predict(object, data = as.data.frame(newdata))$predictions)
-}
+all_predictors <- c(vars_static, vars_dynamic)
 
-metrics <- function(obs, pred) {
-  denom <- sum((obs - mean(obs))^2)
-  data.frame(
-    n = length(obs),
-    RMSE = sqrt(mean((obs - pred)^2)),
-    MAE = mean(abs(obs - pred)),
-    R2 = if (denom > 0) 1 - sum((obs - pred)^2) / denom else NA_real_
+stopifnot(length(all_predictors) == 9L)
+stopifnot(!("kNDVI" %in% all_predictors))
+
+# 采样规模，像元太多时抽样以加速
+MAX_SAMPLES   <- 200000      # 用于模型训练与评估
+NSHAP_SAMPLES <- 30000       # SHAP解释样本上限；保持原参数
+BKG_SIZE      <- 2000        # SHAP 背景集大小
+N_TREES       <- 1000
+
+# ===================== 2 小工具 =====================
+
+list_tif <- function(folder) {
+  if (!dir.exists(folder)) stop("目录不存在：", folder)
+  list.files(
+    folder,
+    pattern = "\\.tif(f)?$",
+    full.names = TRUE,
+    recursive = TRUE,
+    ignore.case = TRUE
   )
 }
 
-# Custom Monte-Carlo permutation approximation used in archived scripts.
-calculate_shap_mc <- function(object, background, newdata, nsim = 64L, seed = 2025L) {
-  background <- as.data.frame(background)
-  newdata <- as.data.frame(newdata)
-  feature_names <- names(newdata)
-  background <- background[, feature_names, drop = FALSE]
+find_exact_tif <- function(folder, stem) {
+  fs <- list_tif(folder)
+  matched <- fs[
+    tolower(tools::file_path_sans_ext(basename(fs))) == tolower(stem)
+  ]
+  if (length(matched) != 1L) {
+    stop(
+      "无法唯一匹配文件：", stem,
+      "\n目录：", folder,
+      "\n匹配数量：", length(matched),
+      "\n目录内TIF：\n", paste(fs, collapse = "\n")
+    )
+  }
+  message("读取：", matched)
+  matched
+}
 
-  n <- nrow(newdata)
-  p <- ncol(newdata)
-  nb <- nrow(background)
-  if (n < 1L || p < 1L || nb < 1L) stop("Empty SHAP input.")
+# 对齐至统一模板，并应用共同样本掩膜
+align_to_tpl <- function(x, tpl, mask_r, method = "bilinear") {
+  if (!inherits(x, "SpatRaster")) x <- terra::rast(x)
+  if (!inherits(tpl, "SpatRaster")) stop("模板必须为SpatRaster")
+  if (!inherits(mask_r, "SpatRaster")) stop("掩膜必须为SpatRaster")
+  if (terra::nlyr(x) != 1L) stop("输入必须为单波段栅格")
 
-  set.seed(seed)
-  shap <- matrix(0, nrow = n, ncol = p, dimnames = list(NULL, feature_names))
-  baseline <- mean(predict_rf(object, background))
-  sampled_baseline <- numeric(n)
-
-  for (s in seq_len(nsim)) {
-    bg_id <- sample.int(nb, size = n, replace = TRUE)
-    working <- background[bg_id, , drop = FALSE]
-    rownames(working) <- NULL
-    previous <- predict_rf(object, working)
-    sampled_baseline <- sampled_baseline + previous / nsim
-
-    feature_order <- sample.int(p)
-    for (j in feature_order) {
-      working[[j]] <- newdata[[j]]
-      current <- predict_rf(object, working)
-      shap[, j] <- shap[, j] + (current - previous) / nsim
-      previous <- current
-    }
+  if (!terra::compareGeom(x, tpl, stopOnError = FALSE)) {
+    message("正在对齐栅格：", names(x))
+    x <- terra::project(x, tpl, method = method)
   }
 
-  attr(shap, "baseline") <- baseline
-  attr(shap, "sampled_baseline") <- sampled_baseline
-  attr(shap, "additivity_error") <-
-    predict_rf(object, newdata) - baseline - rowSums(shap)
-  shap
+  if (!terra::compareGeom(mask_r, tpl, stopOnError = FALSE)) {
+    stop("掩膜与模板网格不一致。")
+  }
+
+  terra::mask(x, mask_r)
 }
 
-# ---------- A. Overall RF + SHAP ----------
-# This reproduces the archived whole-region model settings.
-set.seed(20251113L)
-overall_dt <- copy(dt)
-if (nrow(overall_dt) > 200000L) {
-  overall_dt <- overall_dt[sample.int(.N, 200000L)]
+# 根据截图中的准确文件名读取变量
+find_predictor_file <- function(variable) {
+
+  if (variable == "Elevation") {
+    return(find_exact_tif(STATIC_DIR, "Elevation_static"))
+  }
+  if (variable == "CH") {
+    return(find_exact_tif(STATIC_DIR, "CH_static"))
+  }
+
+  stem <- switch(
+    variable,
+    SSRD = "SSRD_delta_p2_minus_p1",
+    MAP  = "MAP_delta_p2_minus_p1",
+    PDSI = "PDSI_delta_p2_minus_p1",
+    MAT  = "MAT_delta_p2_minus_p1",
+    SM   = "SM_delta_p2_minus_p1",
+    VPD  = "VPD_delta_p2_minus_p1",
+    HFP  = "HFP_delta_p2_minus_p1",
+    stop("未配置变量：", variable)
+  )
+
+  find_exact_tif(DYNAMIC_DIR, stem)
 }
 
-set.seed(2025L)
-train_id <- sample.int(nrow(overall_dt), floor(0.8 * nrow(overall_dt)))
-train <- overall_dt[train_id]
-test  <- overall_dt[-train_id]
+load_predictor <- function(varname, tpl, mask_r) {
+  tif <- find_predictor_file(varname)
+  r <- align_to_tpl(
+    terra::rast(tif),
+    tpl,
+    mask_r,
+    method = "bilinear"
+  )
+  names(r) <- varname
+  r
+}
 
-overall_rf <- ranger::ranger(
-  y ~ .,
-  data = as.data.frame(train[, c("y", all_vars), with = FALSE]),
-  num.trees = 1000,
-  mtry = max(1, floor(sqrt(length(all_vars)))),
+# ===================== 3 读取模板与共同样本掩膜 =====================
+message("[1/6] 读取10 km模板及研究区掩膜")
+
+required_paths <- c(
+  TEMPLATE,
+  BIOME_MASK_TIF,
+  KNDVI_SAMPLE_MASK_TIF
+)
+
+if (any(!file.exists(required_paths))) {
+  stop(
+    "以下输入路径不存在：\n",
+    paste(required_paths[!file.exists(required_paths)], collapse = "\n")
+  )
+}
+
+tpl <- terra::rast(TEMPLATE)[[1]]
+
+if (is.na(terra::crs(tpl)) || terra::crs(tpl) == "") {
+  stop("10 km模板缺少CRS。")
+}
+
+biome_mask <- terra::rast(BIOME_MASK_TIF)[[1]]
+kndvi_sample_mask <- terra::rast(KNDVI_SAMPLE_MASK_TIF)[[1]]
+
+# 分类掩膜采用最近邻方式对齐
+if (!terra::compareGeom(biome_mask, tpl, stopOnError = FALSE)) {
+  biome_mask <- terra::project(biome_mask, tpl, method = "near")
+}
+if (!terra::compareGeom(kndvi_sample_mask, tpl, stopOnError = FALSE)) {
+  kndvi_sample_mask <- terra::project(kndvi_sample_mask, tpl, method = "near")
+}
+
+if (!terra::compareGeom(biome_mask, tpl, stopOnError = FALSE) ||
+    !terra::compareGeom(kndvi_sample_mask, tpl, stopOnError = FALSE)) {
+  stop("BIOME或kNDVI样本掩膜无法与10 km模板对齐。")
+}
+
+# 保存掩膜原始频数，供运行后核查编码
+INPUT_CHECK_DIR <- file.path(OUT_DIR, "00_Input_check")
+dir.create(INPUT_CHECK_DIR, recursive = TRUE, showWarnings = FALSE)
+
+fwrite(
+  as.data.table(terra::freq(biome_mask)),
+  file.path(INPUT_CHECK_DIR, "BIOME_mask_original_frequency.csv")
+)
+fwrite(
+  as.data.table(terra::freq(kndvi_sample_mask)),
+  file.path(INPUT_CHECK_DIR, "kNDVI_sample_mask_original_frequency.csv")
+)
+
+# 当前按常见编码处理：BIOME中0为背景；kNDVI样本掩膜中0/NA为无效、非0为有效。
+# 如果原始编码表说明0是有效类别，需相应调整此处。
+biome_binary <- terra::ifel(
+  is.na(biome_mask) | biome_mask == 0,
+  NA,
+  1
+)
+
+kndvi_binary <- terra::ifel(
+  is.na(kndvi_sample_mask) | kndvi_sample_mask == 0,
+  NA,
+  1
+)
+
+# 共同样本范围：BIOME范围与原kNDVI有效样本范围的交集
+common_mask <- terra::ifel(
+  !is.na(biome_binary) & !is.na(kndvi_binary),
+  1,
+  NA
+)
+names(common_mask) <- "common_sample_mask"
+
+terra::writeRaster(
+  common_mask,
+  file.path(INPUT_CHECK_DIR, "Common_sample_mask_used_10km.tif"),
+  overwrite = TRUE
+)
+
+message("模板分辨率：")
+print(terra::res(tpl))
+message("模板CRS：")
+print(terra::crs(tpl))
+
+# ===================== 4 组装自变量与因变量 =====================
+message("[2/6] 读取AR(1)两阶段均值")
+
+AR1_STAGE1_TIF <- find_exact_tif(
+  AR1_DIR,
+  "AR1_mean_Stage1_200501_200907"
+)
+AR1_STAGE2_TIF <- find_exact_tif(
+  AR1_DIR,
+  "AR1_mean_Stage2_200908_202212"
+)
+AR1_DELTA_REFERENCE_TIF <- find_exact_tif(
+  AR1_DIR,
+  "AR1_change_200501_200907_vs_200908_202212"
+)
+
+ar1_stage1 <- align_to_tpl(
+  terra::rast(AR1_STAGE1_TIF),
+  tpl,
+  common_mask
+)
+ar1_stage2 <- align_to_tpl(
+  terra::rast(AR1_STAGE2_TIF),
+  tpl,
+  common_mask
+)
+
+# 按原研究定义：后期均值减前期均值
+y_r <- ar1_stage2 - ar1_stage1
+names(y_r) <- "AR1_change"
+
+# 与预先计算的AR1_change栅格进行核验，但模型响应变量以两期均值相减结果为准
+ar1_delta_reference <- align_to_tpl(
+  terra::rast(AR1_DELTA_REFERENCE_TIF),
+  tpl,
+  common_mask
+)
+
+delta_abs_diff <- abs(y_r - ar1_delta_reference)
+delta_mean_abs_diff <- terra::global(
+  delta_abs_diff, "mean", na.rm = TRUE
+)[1, 1]
+delta_max_abs_diff <- terra::global(
+  delta_abs_diff, "max", na.rm = TRUE
+)[1, 1]
+
+delta_check <- data.table(
+  stage1_period = "2005-01 to 2009-07",
+  stage2_period = "2009-08 to 2022-12",
+  operation = "Stage II mean minus Stage I mean",
+  mean_absolute_difference = delta_mean_abs_diff,
+  max_absolute_difference = delta_max_abs_diff
+)
+fwrite(
+  delta_check,
+  file.path(INPUT_CHECK_DIR, "AR1_delta_consistency_check.csv")
+)
+
+message("因变量：Stage II mean - Stage I mean")
+message("Stage I：2005-01至2009-07")
+message("Stage II：2009-08至2022-12")
+message("与参考AR1_change的平均绝对差：", signif(delta_mean_abs_diff, 6))
+message("与参考AR1_change的最大绝对差：", signif(delta_max_abs_diff, 6))
+
+if (!is.finite(delta_mean_abs_diff) || !is.finite(delta_max_abs_diff)) {
+  stop("AR(1)差值核验未得到有效结果，请检查栅格。")
+}
+if (delta_mean_abs_diff > 1e-5) {
+  warning(
+    "阶段均值相减结果与预计算AR1_change存在差异，请检查00_Input_check中的核验表。"
+  )
+}
+
+message("[3/6] 读取并对齐9个自变量（不含kNDVI）")
+X_list <- vector("list", length(all_predictors))
+names(X_list) <- all_predictors
+
+for (i in seq_along(all_predictors)) {
+  v <- all_predictors[i]
+  t0 <- Sys.time()
+  message(sprintf("[%d/%d] 开始：%s", i, length(all_predictors), v))
+  X_list[[v]] <- load_predictor(v, tpl, common_mask)
+  message(sprintf(
+    "[%d/%d] 完成：%s，用时 %.1f 秒",
+    i, length(all_predictors), v,
+    as.numeric(difftime(Sys.time(), t0, units = "secs"))
+  ))
+}
+
+if (length(X_list) != 9L ||
+    any(!vapply(X_list, inherits, logical(1), "SpatRaster"))) {
+  stop("9个自变量未全部成功读取。")
+}
+
+X <- X_list[[1]]
+for (i in seq.int(2L, length(X_list))) X <- c(X, X_list[[i]])
+names(X) <- all_predictors
+
+stopifnot(terra::nlyr(X) == 9L)
+stopifnot(!("kNDVI" %in% names(X)))
+
+stk <- c(y_r, X)
+names(stk) <- c("AR1_change", all_predictors)
+stopifnot(terra::nlyr(stk) == 10L)
+
+# 保存本次输入数据清单
+input_manifest <- data.table(
+  role = c(
+    "AR1 Stage I mean",
+    "AR1 Stage II mean",
+    "AR1 delta reference",
+    "Template",
+    "BIOME mask",
+    "kNDVI sample mask only"
+  ),
+  file = c(
+    AR1_STAGE1_TIF,
+    AR1_STAGE2_TIF,
+    AR1_DELTA_REFERENCE_TIF,
+    TEMPLATE,
+    BIOME_MASK_TIF,
+    KNDVI_SAMPLE_MASK_TIF
+  )
+)
+
+for (v in all_predictors) {
+  input_manifest <- rbind(
+    input_manifest,
+    data.table(
+      role = paste0(
+        if (v %in% vars_static) "Static predictor: " else "Dynamic delta predictor: ",
+        v
+      ),
+      file = find_predictor_file(v)
+    )
+  )
+}
+
+fwrite(
+  input_manifest,
+  file.path(INPUT_CHECK_DIR, "Input_file_manifest.csv")
+)
+
+# 转为数据框并抽样
+message("[4/6] 提取完整像元并抽样")
+raw <- as.data.table(as.data.frame(stk, xy = FALSE, cells = TRUE, na.rm = FALSE))
+valid <- Reduce(`&`,lapply(setdiff(names(raw),"cell"),function(nm) is.finite(raw[[nm]])))
+valid_cells <- raw$cell[valid]
+dt <- raw[valid, setdiff(names(raw),"cell"),with=FALSE]
+if(nrow(dt)<20) stop("全区完整像元不足20，请检查输入范围和NoData。")
+setnames(dt, "AR1_change", "y")
+
+if (nrow(dt) > MAX_SAMPLES) {
+  selected <- sample.int(nrow(dt),MAX_SAMPLES)
+  dt <- dt[selected]
+  valid_cells <- valid_cells[selected]
+}
+
+# 拆分训练测试
+set.seed(2025)
+idx_train <- sample(seq_len(nrow(dt)), size = floor(0.8 * nrow(dt)))
+dtr <- dt[idx_train]
+dte <- dt[-idx_train]
+
+# ===================== 5 训练随机森林 =====================
+if (!all(c("y", all_predictors) %in% names(dtr))) stop("训练集缺少变量，请检查栅格合并步骤。")
+form <- stats::reformulate(all_predictors, response="y")
+message("[5/6] 训练随机森林：", nrow(dtr), " 个训练样本，", N_TREES, " 棵树")
+rf <- ranger(
+  verbose = TRUE,
+  formula = form,
+  data = dtr,
+  num.trees = N_TREES,
+  mtry = max(1, floor(sqrt(ncol(dtr) - 1))),
   min.node.size = 5,
   importance = "impurity",
   respect.unordered.factors = "partition",
   seed = 2025
 )
 
-overall_perf <- rbind(
-  cbind(split = "train", metrics(train$y, predict_rf(overall_rf, train[, ..all_vars]))),
-  cbind(split = "test",  metrics(test$y,  predict_rf(overall_rf, test[, ..all_vars])))
+# 评估
+pred_tr <- predict(rf, dtr)$predictions
+pred_te <- predict(rf, dte)$predictions
+rmse   <- function(obs, pre) sqrt(mean((obs-pre)^2))
+mae    <- function(obs, pre) mean(abs(obs-pre))
+r2     <- function(obs, pre) 1 - sum((obs-pre)^2) / sum((obs-mean(obs))^2)
+
+perf <- data.frame(
+  set = c("train","test"),
+  RMSE = c(rmse(dtr$y, pred_tr), rmse(dte$y, pred_te)),
+  MAE  = c(mae(dtr$y, pred_tr),  mae(dte$y, pred_te)),
+  R2   = c(r2(dtr$y, pred_tr),   r2(dte$y, pred_te))
 )
-fwrite(overall_perf, file.path(OUT_DIR, "overall_RF_performance.csv"))
+write.csv(perf, file.path(OUT_DIR, "rf_performance.csv"), row.names = FALSE)
 
-set.seed(2025L)
-shap_id <- sample.int(nrow(overall_dt), min(30000L, nrow(overall_dt)))
-X_shap <- as.data.frame(overall_dt[shap_id, ..all_vars])
-y_shap <- overall_dt$y[shap_id]
+# ===================== 6 计算 SHAP【修正版】 =====================
+# 选择用于 SHAP 的样本与背景
+X_all <- dt[, !c("y"), with = FALSE]
 
-set.seed(2025L)
-background <- as.data.frame(train[sample.int(nrow(train), min(2000L, nrow(train))), ..all_vars])
+if (nrow(X_all) > NSHAP_SAMPLES) {
+  sel <- sample(seq_len(nrow(X_all)), NSHAP_SAMPLES)
+  X_shap <- X_all[sel]
+  y_shap <- dt$y[sel]
+} else {
+  sel <- seq_len(nrow(X_all))
+  X_shap <- X_all
+  y_shap <- dt$y
+}
 
-overall_shap <- calculate_shap_mc(
-  overall_rf, background, X_shap,
-  nsim = 64L, seed = 3025L
-)
+bg <- dtr[sample.int(nrow(dtr), min(BKG_SIZE, nrow(dtr))), names(X_all), with = FALSE]
 
-saveRDS(
-  list(model = overall_rf, performance = overall_perf,
-       shap = overall_shap, X_shap = X_shap,
-       background = background, y_shap = y_shap,
-       settings = list(seed = 2025, sample_seed = 20251113,
-                       trees = 1000, mtry = floor(sqrt(length(all_vars))),
-                       min.node.size = 5, train_fraction = 0.8,
-                       max_samples = 200000, shap_n = 30000,
-                       background_n = 2000, shap_nsim = 64,
-                       shap_seed = 3025)),
-  file.path(OUT_DIR, "overall_RF_SHAP.rds")
-)
+# 解释输入转换为data.frame
+X_shap <- as.data.frame(X_shap)
+bg     <- as.data.frame(bg)
 
-# ---------- B. Biome-specific RF + SHAP ----------
-performance_list <- list()
-importance_list <- list()
+pred_fun <- function(object, newdata) {
+  predict(object, data = newdata)$predictions
+}
 
-for (code_chr in names(biome_map)) {
-  code_i <- as.integer(code_chr)
-  biome_name <- unname(biome_map[code_chr])
-  message("Biome: ", biome_name, " (code ", code_i, ")")
-
-  group_dt <- copy(dt[biome_code == code_i])
-  if (nrow(group_dt) < MIN_BIOME_N) {
-    warning(biome_name, " has fewer than ", MIN_BIOME_N, " complete cells; skipped.")
-    next
+calculate_shap <- function(
+    object,
+    background,
+    newdata,
+    pred_fun,
+    nsim = 64,
+    seed = 2025
+) {
+  
+  background <- as.data.frame(background)
+  newdata <- as.data.frame(newdata)
+  
+  feature_names <- names(newdata)
+  
+  if (!all(
+    feature_names %in% names(background)
+  )) {
+    stop("背景集与解释样本的变量名称不一致。")
   }
-
-  set.seed(SEED + code_i)
-  if (nrow(group_dt) > MAX_MODEL_N) {
-    group_dt <- group_dt[sample.int(.N, MAX_MODEL_N)]
-  }
-
-  model_data <- as.data.frame(group_dt[, c("y", all_vars), with = FALSE])
-  train_id <- sample.int(nrow(model_data), floor(0.8 * nrow(model_data)))
-  train_data <- model_data[train_id, , drop = FALSE]
-  test_data <- model_data[-train_id, , drop = FALSE]
-
-  used_features <- all_vars[
-    vapply(train_data[all_vars], function(x) length(unique(x)) > 1L, logical(1))
+  
+  background <- background[
+    , feature_names,
+    drop = FALSE
   ]
-  if (length(used_features) < 2L) {
-    warning(biome_name, " has fewer than two non-constant predictors; skipped.")
-    next
+  
+  n <- nrow(newdata)
+  p <- ncol(newdata)
+  nb <- nrow(background)
+  
+  if (n < 1L || p < 1L || nb < 1L) {
+    stop("解释样本、变量或背景样本为空。")
   }
-
-  rf <- ranger::ranger(
-    x = train_data[used_features],
-    y = train_data$y,
-    num.trees = N_TREES,
-    mtry = max(1, floor(sqrt(length(used_features)))),
-    min.node.size = 5,
-    importance = "none",
-    seed = SEED + code_i
+  
+  if (
+    length(nsim) != 1L ||
+    !is.finite(nsim) ||
+    nsim < 1
+  ) {
+    stop("nsim必须是正整数。")
+  }
+  
+  nsim <- as.integer(nsim)
+  
+  set.seed(seed)
+  
+  shap_values <- matrix(
+    0,
+    nrow = n,
+    ncol = p,
+    dimnames = list(
+      NULL,
+      feature_names
+    )
   )
-
-  train_pred <- predict_rf(rf, train_data[used_features])
-  test_pred <- predict_rf(rf, test_data[used_features])
-  perf <- rbind(
-    cbind(biome = biome_name, split = "train", metrics(train_data$y, train_pred)),
-    cbind(biome = biome_name, split = "test", metrics(test_data$y, test_pred))
+  
+  baseline <- mean(
+    pred_fun(
+      object,
+      background
+    )
   )
-  performance_list[[biome_name]] <- perf
-
-  # Background samples are drawn only from the training data.
-  background_i <- train_data[
-    sample.int(nrow(train_data), min(BACKGROUND_N, nrow(train_data))),
-    used_features, drop = FALSE
-  ]
-
-  # Explanation samples are drawn from the biome's full model_data.
-  shap_id <- sample.int(nrow(model_data), min(MAX_SHAP_N, nrow(model_data)))
-  X_shap_i <- model_data[shap_id, used_features, drop = FALSE]
-
-  shap_i <- calculate_shap_mc(
-    object = rf,
-    background = background_i,
-    newdata = X_shap_i,
-    nsim = SHAP_NSIM,
-    seed = SEED + 1000L + code_i
+  
+  sampled_baseline <- numeric(n)
+  
+  progress_bar <- utils::txtProgressBar(
+    min = 0,
+    max = nsim,
+    style = 3
   )
-
-  imp <- data.table(
-    biome = biome_name,
-    feature = colnames(shap_i),
-    mean_abs_shap = colMeans(abs(shap_i))
-  )[order(-mean_abs_shap)]
-
-  importance_list[[biome_name]] <- imp
-
-  fwrite(
-    cbind(data.table(row_id = seq_len(nrow(shap_i))), as.data.table(shap_i)),
-    file.path(OUT_DIR, paste0(biome_name, "_SHAP_values.csv"))
+  
+  on.exit(
+    close(progress_bar),
+    add = TRUE
   )
-  fwrite(imp, file.path(OUT_DIR, paste0(biome_name, "_SHAP_importance.csv")))
-  saveRDS(
-    list(model = rf, performance = perf, shap = shap_i,
-         X_shap = X_shap_i, background = background_i,
-         used_features = used_features,
-         settings = list(seed = SEED, biome_code = code_i,
-                         model_seed = SEED + code_i,
-                         shap_seed = SEED + 1000L + code_i,
-                         trees = N_TREES, mtry = floor(sqrt(length(used_features))),
-                         min.node.size = 5, train_fraction = 0.8,
-                         max_model_n = MAX_MODEL_N,
-                         max_shap_n = MAX_SHAP_N,
-                         background_n = BACKGROUND_N,
-                         shap_nsim = SHAP_NSIM)),
-    file.path(OUT_DIR, paste0(biome_name, "_RF_SHAP.rds"))
+  
+  for (s in seq_len(nsim)) {
+    
+    background_id <- sample.int(
+      nb,
+      size = n,
+      replace = TRUE
+    )
+    
+    working_data <- background[
+      background_id,
+      ,
+      drop = FALSE
+    ]
+    
+    rownames(working_data) <- NULL
+    
+    previous_prediction <- pred_fun(
+      object,
+      working_data
+    )
+    
+    sampled_baseline <- sampled_baseline +
+      previous_prediction / nsim
+    
+    feature_order <- sample.int(p)
+    
+    for (j in feature_order) {
+      
+      working_data[[j]] <- newdata[[j]]
+      
+      current_prediction <- pred_fun(
+        object,
+        working_data
+      )
+      
+      shap_values[, j] <- shap_values[, j] +
+        (
+          current_prediction -
+            previous_prediction
+        ) / nsim
+      
+      previous_prediction <- current_prediction
+    }
+    
+    utils::setTxtProgressBar(
+      progress_bar,
+      s
+    )
+  }
+  
+  if (any(!is.finite(shap_values))) {
+    stop("SHAP矩阵出现非有限值。")
+  }
+  
+  predicted <- pred_fun(
+    object,
+    newdata
   )
+  
+  attr(
+    shap_values,
+    "baseline"
+  ) <- baseline
+  
+  attr(
+    shap_values,
+    "sampled_baseline"
+  ) <- sampled_baseline
+  
+  attr(
+    shap_values,
+    "additivity_error"
+  ) <- predicted -
+    baseline -
+    rowSums(shap_values)
+  
+  shap_values
 }
 
-if (length(performance_list)) {
-  fwrite(rbindlist(performance_list), file.path(OUT_DIR, "biome_RF_performance.csv"))
-}
-if (length(importance_list)) {
-  fwrite(rbindlist(importance_list), file.path(OUT_DIR, "biome_SHAP_importance_all.csv"))
+
+# ==================== 全研究区SHAP（64次蒙特卡洛） ====================
+
+
+# 先保存模型和解释输入；SHAP过程中中断时仍保留此文件。
+saveRDS(list(model=rf, X_shap=X_shap, background=bg, y_observed=y_shap,
+             cell=valid_cells[sel], performance=perf),
+        file.path(OUT_DIR, "Before_SHAP_checkpoint.rds"))
+message("[6/6] 计算SHAP：", nrow(X_shap), " 个解释样本，64轮；每轮完成更新进度")
+shap_mat <- calculate_shap(rf, bg, X_shap, pred_fun, nsim=64, seed=3025)
+saveRDS(list(shap=shap_mat, X_shap=X_shap, y_observed=y_shap,
+             cell=valid_cells[sel]), file.path(OUT_DIR, "SHAP_raw_checkpoint.rds"))
+message("SHAP计算完成，正在整理表格和绘图……")
+
+return(list(model=rf, X_shap=X_shap, shap=shap_mat, background=bg,
+  cell=valid_cells[sel], y_observed=y_shap, performance=perf, out_dir=OUT_DIR,
+  settings=list(MAX_SAMPLES=MAX_SAMPLES, NSHAP_SAMPLES=NSHAP_SAMPLES,
+                BKG_SIZE=BKG_SIZE, N_TREES=N_TREES, nsim=64,
+                model_seed=2025, shap_seed=3025)))
+
 }
 
-capture.output(sessionInfo(), file = file.path(OUT_DIR, "R_sessionInfo.txt"))
-message("RF/SHAP workflow completed.")
+# ===================== 获取分析结果 =====================
+if (identical(MODE, "full")) {
+  result <- run_full_analysis()
+  OUT_DIR <- result$out_dir
+  saveRDS(result, file.path(OUT_DIR,"Whole_region_RF_SHAP.rds"))
+} else if (identical(MODE, "replot")) {
+  message("请选择Whole_region_RF_SHAP.rds或Whole_region_SHAP_samples.csv")
+  INPUT_FILE <- file.choose()
+  OUT_DIR <- file.path(dirname(INPUT_FILE), paste0("Final_two_panel_",format(Sys.time(),"%Y%m%d_%H%M%S")))
+  dir.create(OUT_DIR, recursive=TRUE, showWarnings=FALSE)
+  if (grepl("\\.rds$",INPUT_FILE,ignore.case=TRUE)) {
+    result <- readRDS(INPUT_FILE)
+  } else {
+    dat <- fread(INPUT_FILE)
+    shap_names <- grep("^SHAP_",names(dat),value=TRUE)
+    fn <- sub("^SHAP_","",shap_names)
+    if (!length(fn) || !all(fn %in% names(dat))) stop("请选择含特征值和SHAP_列的样本表。")
+    sm <- as.matrix(dat[, ..shap_names]); colnames(sm) <- fn
+    result <- list(shap=sm,X_shap=as.data.frame(dat[, ..fn]))
+  }
+} else stop("MODE只能是full或replot")
+if (is.null(result$shap) || is.null(result$X_shap)) stop("结果文件缺少shap或X_shap。")
+S <- as.matrix(result$shap)
+V <- as.data.frame(result$X_shap)
+if (is.null(colnames(S))) stop("SHAP缺少变量名称。")
+
+# ===================== 最终两联图及统一排序 =====================
+features <- colnames(S)
+if (!all(features %in% names(V)) || nrow(S)!=nrow(V)) stop("特征值与SHAP不匹配。")
+V <- V[, features, drop=FALSE]
+if (any(!is.finite(S))) stop("SHAP包含非有限值，请检查结果文件。")
+# 全研究区统一标准：所有解释样本的mean(abs(SHAP))降序。
+imp <- data.table(feature=features, mean_abs_shap=colMeans(abs(S)))
+setorder(imp, -mean_abs_shap, feature)
+imp[, rank := seq_len(.N)]
+order_features <- imp$feature
+# 与模板一样使用变量缩写；动态变量的阶段差值含义写入Notes。
+label_feature <- function(x) ifelse(x=="DEM", "Elevation", x)
+long <- rbindlist(lapply(features, function(f) {
+  v <- as.numeric(V[[f]])
+  good <- is.finite(v)
+  sc <- rep(NA_real_, length(v))
+  if (any(good)) {
+    rr <- range(v[good])
+    sc[good] <- if(diff(rr)==0) 0.5 else (v[good]-rr[1])/diff(rr)
+  }
+  data.table(feature=f, shap=S[, f], value=v, value_sc=sc)
+}))
+long[, feature := factor(feature, levels=rev(order_features))]
+imp[, feature_plot := factor(feature, levels=rev(order_features))]
+# 模板：普通无衬线字体、无外框、细底轴、左侧不显示刻度线。
+base_theme <- theme_classic(base_size=11, base_family="sans") +
+  theme(text=element_text(colour="black", face="bold"),
+        axis.text=element_text(colour="black", face="bold", size=10),
+        axis.text.x=element_text(face="bold", colour="black", size=10),
+        axis.text.y=element_text(face="bold", colour="black", size=10),
+        axis.title=element_text(face="bold", colour="black"),
+        axis.title.x=element_text(face="bold", colour="black", size=11, margin=margin(t=3)),
+        axis.title.y=element_text(face="bold", colour="black"),
+        axis.line.x=element_line(colour="black", linewidth=0.4),
+        axis.line.y=element_blank(), axis.ticks.y=element_blank(),
+        axis.ticks.x=element_line(linewidth=0.35),
+        plot.background=element_rect(fill="white", colour=NA),
+        plot.margin=margin(3, 3, 3, 3),
+        legend.title=element_text(face="bold", colour="black", size=9),
+        legend.text=element_text(face="bold", colour="black", size=8))
+p_bar <- ggplot(imp, aes(x=mean_abs_shap, y=feature_plot)) +
+  geom_col(fill="#F27638", width=0.80) +
+  scale_y_discrete(labels=label_feature, expand=expansion(add=0.55)) +
+  scale_x_continuous(expand=expansion(mult=c(0, 0.02)),
+                     labels=function(x) sprintf("%.3f", x)) +
+  labs(x="mean(|SHAP value|)", y=NULL) + base_theme +
+  theme(axis.line.y=element_line(linewidth=0.35))
+set.seed(2025)
+p_bee <- ggplot(long, aes(x=shap, y=feature, colour=value_sc)) +
+  geom_vline(xintercept=0, colour="grey50", linewidth=0.4) +
+  ggbeeswarm::geom_quasirandom(groupOnX=FALSE, width=0.32, size=0.65, alpha=0.65) +
+  scale_colour_gradientn(colours=c("#111111", "#76500B", "#D38A00", "#FFC000"),
+                         limits=c(0,1), breaks=c(0,1), labels=c("Low","High"),
+                         name="Feature value", na.value="grey70") +
+  guides(colour="none") +
+  scale_y_discrete(labels=label_feature, expand=expansion(add=0.55)) +
+  scale_x_continuous(expand=expansion(mult=c(0.015,0.015))) +
+  labs(x="SHAP value (impact on model output)", y=NULL) + base_theme +
+  theme(panel.grid.major.y=element_line(colour="grey88", linewidth=0.3, linetype="dotted"),
+        legend.margin=margin(0,0,0,0),
+        legend.box.spacing=grid::unit(0,"mm"),
+        legend.justification="center")
+# 先对齐两图的绘图区，使每行驱动因子高度一致。
+aligned <- cowplot::align_plots(p_bar, p_bee, align="h", axis="tb")
+# 左图预留左侧箭头位置，上方预留(a)(b)的位置；不用边框和All标题。
+panel_a <- ggdraw() + draw_plot(aligned[[1]], x=0.13, y=0, width=0.87, height=0.90) +
+  draw_label("(a)", x=0.07, y=0.975, hjust=0, vjust=1, size=18, fontface="bold") +
+  draw_label("Increasing variable importance", x=0.085, y=0.43, angle=90, size=13, fontface="bold") +
+  draw_grob(grid::segmentsGrob(
+    x0=grid::unit(0.085, "npc"), x1=grid::unit(0.085, "npc"),
+    y0=grid::unit(0.79, "npc"), y1=grid::unit(0.88, "npc"),
+    arrow=grid::arrow(length=grid::unit(2.8,"mm"), type="closed"),
+    gp=grid::gpar(col="black", fill="black", lwd=1.1)))
+# 手工绘制色条和文字：标题中心与色条中心使用同一y坐标。
+# 这样不受ggplot图例标题旋转及版本差异影响。
+legend_bottom <- 0.32
+legend_height <- 0.40
+legend_middle <- legend_bottom + legend_height/2
+legend_colours <- grDevices::colorRampPalette(
+  c("#111111", "#76500B", "#D38A00", "#FFC000"))(256)
+legend_grob <- grid::rasterGrob(
+  matrix(rev(legend_colours), ncol=1),
+  width=grid::unit(1,"npc"), height=grid::unit(1,"npc"), interpolate=TRUE)
+panel_b <- ggdraw() +
+  draw_plot(aligned[[2]], x=0, y=0, width=0.86, height=0.90) +
+  draw_label("(b)", x=0.015, y=0.975, hjust=0, vjust=1,
+             size=18, fontface="bold") +
+  draw_grob(legend_grob, x=0.875, y=legend_bottom,
+            width=0.022, height=legend_height) +
+  draw_label("High", x=0.905, y=legend_bottom+legend_height,
+             hjust=0, vjust=0.5, size=8, fontface="bold") +
+  draw_label("Low", x=0.905, y=legend_bottom,
+             hjust=0, vjust=0.5, size=8, fontface="bold") +
+  draw_label("Feature value", x=0.935, y=legend_middle,
+             angle=90, hjust=0.5, vjust=0.5, size=10, fontface="bold")
+combined <- plot_grid(panel_a, panel_b, ncol=2, rel_widths=c(1,1))
+save_plot_pair <- function(p, name, w, h) {
+  ggsave(file.path(OUT_DIR,paste0(name,".png")), p, width=w, height=h, dpi=600, bg="white")
+  ggsave(file.path(OUT_DIR,paste0(name,".pdf")), p, width=w, height=h,
+         device=grDevices::pdf, useDingbats=FALSE, bg="white")
+}
+save_plot_pair(panel_a, "All_mean_absolute_SHAP_importance", 5.8, 4.8)
+save_plot_pair(panel_b, "All_SHAP_beeswarm", 5.8, 4.8)
+save_plot_pair(combined, "All_SHAP_template_style", 11.6, 4.8)
+fwrite(imp[, .(rank, feature, mean_abs_shap)], file.path(OUT_DIR,"All_mean_absolute_SHAP_importance.csv"))
+saveRDS(list(bar=p_bar, beeswarm=p_bee, combined=combined, importance=imp),
+        file.path(OUT_DIR,"All_SHAP_plot_objects.rds"))
+writeLines(c("本版以原始整体区域RF-SHAP代码为母版，保留随机80:20训练/测试划分、RF训练和Monte Carlo permutation SHAP方法。",
+             "主分析未采用空间CV；5折空间CV作为后续独立补充验证，不替代本版主分析。",
+             "柱长和排序：全研究区全部解释样本mean(abs(SHAP))，未转换为百分比。",
+             "动态变量SSRD、MAP、PDSI、MAT、SM、VPD、HFP均为新断点阶段差值；Elevation、CH为静态原值。kNDVI仅用于共同样本掩膜，不进入RF和SHAP。",
+             "变量缩写参照模板不显示Δ，图注需说明动态变量代表阶段差值。",
+             "颜色0—1为每个变量内部的最小最大缩放，不改变SHAP或重要性排序。"),
+           file.path(OUT_DIR,"Notes.txt"), useBytes=TRUE)
+message("重绘完成，输出：", OUT_DIR)
+
+# ===================== 保存用于复核和后续作图的原始结果 =====================
+fwrite(long, file.path(OUT_DIR,"Whole_region_SHAP_long.csv"))
+if (identical(MODE,"full")) {
+  shap_table <- as.data.table(S)
+  setnames(shap_table, paste0("SHAP_",colnames(S)))
+  sample_table <- cbind(data.table(cell=result$cell,
+    observed_delta_AR1=result$y_observed,
+    predicted_delta_AR1=predict(result$model,data=V)$predictions),
+    as.data.table(V), shap_table)
+  fwrite(sample_table,file.path(OUT_DIR,"Whole_region_SHAP_samples.csv"))
+  result$importance <- imp[, .(rank,feature,mean_abs_shap)]
+  result$plots <- list(bar=p_bar,beeswarm=p_bee,combined=combined)
+  saveRDS(result,file.path(OUT_DIR,"Whole_region_RF_SHAP.rds"))
+}
+capture.output(sessionInfo(),file=file.path(OUT_DIR,"R_sessionInfo.txt"))
+message("最终归档版完成。输出目录：",OUT_DIR)
