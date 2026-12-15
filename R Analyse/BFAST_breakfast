@@ -1,0 +1,312 @@
+
+
+# -------------------------
+# 公共参数
+# -------------------------
+
+BREAK_DATE <- as.Date("2009-07-01")
+
+BLOCK_LENGTHS <- c(12, 24, 36)
+
+BOOT_N <- 2000
+
+
+# -------------------------
+# 读取月度AR(1)数据
+# -------------------------
+
+read_ar1_data <- function() {
+
+  cat("请选择区域平均AR(1)月度CSV文件\n")
+
+  f <- file.choose()
+
+  d <- read.csv(
+    f,
+    stringsAsFactors = FALSE,
+    check.names = FALSE,
+    fileEncoding = "UTF-8-BOM"
+  )
+
+  # 日期列识别
+  date_candidates <- c(
+    "Date", "date", "Month", "month",
+    "年月", "月份", "time", "Time"
+  )
+
+  date_col <- intersect(date_candidates, names(d))
+
+  if (length(date_col) == 0) {
+    date_col <- names(d)[1]
+  } else {
+    date_col <- date_col[1]
+  }
+
+  # AR1数值列识别
+  value_candidates <- c(
+    "AR1", "mean_AR1", "Mean_AR1",
+    "Regional_mean_AR1",
+    "AR1_mean", "Mean", "mean", "value"
+  )
+
+  value_col <- intersect(value_candidates, names(d))
+
+  if (length(value_col) == 0) {
+
+    numeric_cols <- names(d)[
+      vapply(d, is.numeric, logical(1))
+    ]
+
+    numeric_cols <- setdiff(numeric_cols, date_col)
+
+    if (length(numeric_cols) != 1) {
+      stop(
+        "无法自动识别AR1数值列，请检查CSV字段。"
+      )
+    }
+
+    value_col <- numeric_cols[1]
+
+  } else {
+
+    value_col <- value_col[1]
+
+  }
+
+  # 日期转换
+  z <- trimws(as.character(d[[date_col]]))
+  z <- gsub("[./]", "-", z)
+
+  dates <- rep(as.Date(NA), length(z))
+
+  # YYYYMM
+  ix <- grepl("^[0-9]{6}$", z)
+
+  dates[ix] <- as.Date(
+    paste0(
+      substr(z[ix], 1, 4), "-",
+      substr(z[ix], 5, 6), "-01"
+    )
+  )
+
+  # YYYY-MM
+  ix <- is.na(dates) &
+    grepl("^[0-9]{4}-[0-9]{1,2}$", z)
+
+  dates[ix] <- as.Date(
+    paste0(z[ix], "-01")
+  )
+
+  # YYYY-MM-DD
+  ix <- is.na(dates) &
+    grepl(
+      "^[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}$",
+      z
+    )
+
+  dates[ix] <- as.Date(z[ix])
+
+  dates <- as.Date(
+    format(dates, "%Y-%m-01")
+  )
+
+  dat <- data.frame(
+    Date = dates,
+    AR1 = suppressWarnings(
+      as.numeric(d[[value_col]])
+    )
+  )
+
+  dat <- dat[complete.cases(dat), ]
+
+  dat <- dat[order(dat$Date), ]
+
+  dat <- dat[!duplicated(dat$Date), ]
+
+  if (nrow(dat) < 60) {
+    stop("有效AR1月度数据不足60条。")
+  }
+
+  dat$index <- seq_len(nrow(dat))
+
+  ym <- as.integer(format(dat$Date, "%Y")) * 12 +
+    as.integer(format(dat$Date, "%m"))
+
+  if (any(diff(ym) != 1)) {
+    stop("月度序列存在缺月，请检查数据。")
+  }
+
+  return(dat)
+
+}
+
+
+# -------------------------
+# 输出目录
+# -------------------------
+
+get_output_dir <- function() {
+
+  desktop <- file.path(
+    Sys.getenv("USERPROFILE"),
+    "Desktop"
+  )
+
+  if (!dir.exists(desktop)) {
+    desktop <- path.expand("~/Desktop")
+  }
+
+  out <- file.path(
+    desktop,
+    "JEMA断点返修资料",
+    "中文资料包",
+    "04_断点分析结果"
+  )
+
+  dir.create(
+    out,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+
+  return(out)
+
+}
+
+
+
+
+# 01 BFAST断点识别
+# h=0.10、0.15、0.20
+# breaks=1
+
+if (!requireNamespace("bfast", quietly = TRUE)) {
+  install.packages("bfast")
+}
+
+dat <- read_ar1_data()
+
+out <- get_output_dir()
+
+y <- ts(
+  dat$AR1,
+  start = c(
+    as.integer(format(dat$Date[1], "%Y")),
+    as.integer(format(dat$Date[1], "%m"))
+  ),
+  frequency = 12
+)
+
+h_values <- c(0.10, 0.15, 0.20)
+
+fits <- vector("list", length(h_values))
+
+results <- data.frame(
+  h = h_values,
+  Breakpoint_index = NA_integer_,
+  Breakpoint_date = NA_character_,
+  Status = NA_character_
+)
+
+extract_bp <- function(x) {
+
+  if (is.null(x)) return(NA_integer_)
+
+  if (is.list(x)) {
+
+    if (!is.null(x$bp.Vt)) {
+
+      z <- x$bp.Vt
+
+      if (!is.null(z$breakpoints)) {
+        return(as.integer(z$breakpoints[1]))
+      }
+
+      if (is.numeric(z)) {
+        return(as.integer(z[1]))
+      }
+
+    }
+
+    for (i in seq_along(x)) {
+
+      b <- extract_bp(x[[i]])
+
+      if (!is.na(b)) return(b)
+
+    }
+
+  }
+
+  return(NA_integer_)
+
+}
+
+for (i in seq_along(h_values)) {
+
+  cat("正在运行BFAST，h =", h_values[i], "\n")
+
+  fits[[i]] <- tryCatch(
+
+    bfast::bfast(
+      y,
+      h = h_values[i],
+      season = "harmonic",
+      breaks = 1,
+      max.iter = 10
+    ),
+
+    error = function(e) {
+      message(conditionMessage(e))
+      NULL
+    }
+
+  )
+
+  if (!is.null(fits[[i]])) {
+
+    bp <- extract_bp(fits[[i]])
+
+    if (
+      length(bp) == 1 &&
+      !is.na(bp) &&
+      bp >= 1 &&
+      bp <= nrow(dat)
+    ) {
+
+      results$Breakpoint_index[i] <- bp
+
+      results$Breakpoint_date[i] <-
+        format(dat$Date[bp], "%Y-%m")
+
+      results$Status[i] <- "Extracted"
+
+    } else {
+
+      results$Status[i] <- "Model fitted; inspect model object"
+
+    }
+
+  } else {
+
+    results$Status[i] <- "Model error"
+
+  }
+
+}
+
+write.csv(
+  results,
+  file.path(out, "01_BFAST结果.csv"),
+  row.names = FALSE,
+  fileEncoding = "UTF-8"
+)
+
+saveRDS(
+  fits,
+  file.path(out, "01_BFAST模型对象.rds")
+)
+
+print(results)
+
+
