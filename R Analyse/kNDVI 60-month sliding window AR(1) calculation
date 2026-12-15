@@ -1,6 +1,6 @@
 
 # ============================================================
-# 5km逐像元60个月滑动窗口AR(1)计算
+# 10km逐像元60个月滑动窗口AR(1)计算
 #
 # 时间：2000.02—2023.12
 # STL残差：287个月
@@ -24,18 +24,18 @@ terraOptions(
 
 # STL残差文件
 residual_file <- paste0(
-  "E:/NDVI-kNDVI全处理流程/10_5km_STL残差/",
-  "kNDVI_STL_Remainder_5km_122184.tif"
+  "E:/NDVI-kNDVI全处理流程/10_10km_STL残差/",
+  "kNDVI_STL_Remainder_10km_36374.tif"
 )
 
-# 最终122184像元掩膜
+# 最终36374像元掩膜
 mask_file <- paste0(
   "E:/NDVI-kNDVI全处理流程/5_固定空间范围诊断/",
   "287个月完整观测像元（最终掩膜）.tif"
 )
 
 # AR(1)输出目录
-output_dir <- "E:/NDVI-kNDVI全处理流程/11_5km_AR1_60个月滑动窗口"
+output_dir <- "E:/NDVI-kNDVI全处理流程/11_10km_AR1_60个月滑动窗口"
 
 dir.create(
   output_dir,
@@ -108,7 +108,7 @@ mask_n <- as.numeric(
 
 cat("最终掩膜像元：", mask_n, "\n")
 
-if (mask_n != 122184) {
+if (mask_n != 36374) {
   stop("最终掩膜像元数量不正确！")
 }
 
@@ -126,7 +126,7 @@ residual_counts <- as.numeric(
   )[,1]
 )
 
-if (!all(residual_counts == 122184)) {
+if (!all(residual_counts == 36374)) {
   stop("部分月份残差存在缺失，停止AR(1)计算！")
 }
 
@@ -385,7 +385,7 @@ for (i in seq_len(total_windows)) {
       Above_one_pixels = above_one_n,
       Below_minus_one_pixels = below_minus_one_n,
       Status = ifelse(
-        valid_n == 122184,
+        valid_n == 36374,
         "PASS",
         "CHECK"
       )
@@ -435,8 +435,8 @@ cat("====================================\n")
 cat("完成窗口数：", nrow(ar1_summary), "\n")
 
 cat(
-  "有效像元全部达到122184的窗口：",
-  sum(ar1_summary$Valid_pixels == 122184),
+  "有效像元全部达到36374的窗口：",
+  sum(ar1_summary$Valid_pixels == 36374),
   "\n"
 )
 
