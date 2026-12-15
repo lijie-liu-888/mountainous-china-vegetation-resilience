@@ -1,0 +1,714 @@
+
+# ============================================================
+# Fig. S3 new breakpoint reconstruction
+# Study period: 2000-02 to 2023-12
+# Breakpoint: 2009-07
+#
+# STL detrending:
+# s.window = "periodic"
+# t.window = 13, 19, 25, 31, 49, 73
+#
+# AR(1):
+# 60-month rolling window
+# stats::ar.ols()
+#
+# Outputs:
+# 1. Six AR(1) multiband TIFFs
+# 2. Regional mean AR(1) CSV
+# 3. Regional Kendall CSV for Fig. S3b
+# 4. Pixel Kendall CSV for Fig. S3c-h
+# ============================================================
+
+
+# ============== 0. Packages ==============
+
+.safe_install <- function(pkgs) {
+  
+  miss <- pkgs[
+    !pkgs %in% rownames(installed.packages())
+  ]
+  
+  if (length(miss) > 0) {
+    
+    options(repos = c(
+      CRAN = "https://cloud.r-project.org"
+    ))
+    
+    install.packages(
+      miss,
+      dependencies = TRUE
+    )
+  }
+}
+
+.safe_install(c("terra", "lubridate", "readr"))
+
+suppressPackageStartupMessages({
+  library(terra)
+  library(lubridate)
+  library(readr)
+})
+
+
+# ============== 1. Parameters ==============
+
+START_DATE <- as.Date("2000-02-01")
+END_DATE   <- as.Date("2023-12-01")
+
+BREAK_DATE <- as.Date("2009-07-01")
+
+T_WINDOWS <- c(13, 19, 25, 31, 49, 73)
+
+ROLLING_WINDOW <- 60
+
+ALPHA <- 0.05
+
+# STL settings
+S_WINDOW <- "periodic"
+
+# AR.OLS settings used in this reconstruction.
+# Please verify these against the original AR(1) calculation script.
+AR_ORDER_MAX <- 1
+AR_AIC <- FALSE
+AR_DEMEAN <- TRUE
+AR_INTERCEPT <- TRUE
+
+
+# ============== 2. Dates ==============
+
+dates <- seq(
+  START_DATE,
+  END_DATE,
+  by = "month"
+)
+
+N_MONTHS <- length(dates)
+
+if (N_MONTHS != 287) {
+  stop("Monthly date sequence is not 287 months.")
+}
+
+# Rolling-window endpoint dates
+ar_dates <- dates[
+  ROLLING_WINDOW:N_MONTHS
+]
+
+N_ROLL <- length(ar_dates)
+
+# Classification by window endpoint
+pre_index <- which(
+  ar_dates <= BREAK_DATE
+)
+
+post_index <- which(
+  ar_dates > BREAK_DATE
+)
+
+cat("Monthly observations:", N_MONTHS, "\n")
+cat("Rolling AR(1) observations:", N_ROLL, "\n")
+cat("Pre-breakpoint endpoints:", length(pre_index), "\n")
+cat("Post-breakpoint endpoints:", length(post_index), "\n")
+
+
+# ============== 3. Select input folder ==============
+
+cat("Select folder containing 287 monthly kNDVI TIFFs.\n")
+
+input_dir <- choose.dir(
+  caption = "Select monthly kNDVI TIFF folder"
+)
+
+if (is.na(input_dir)) {
+  stop("No input folder selected.")
+}
+
+files <- list.files(
+  input_dir,
+  pattern = "\\.(tif|tiff)$",
+  full.names = TRUE,
+  ignore.case = TRUE
+)
+
+if (length(files) != N_MONTHS) {
+  stop(
+    "Expected 287 TIFF files, but found ",
+    length(files)
+  )
+}
+
+
+
+# ============== 4. Sort monthly files ==============
+
+# 文件名格式：YYYYMM.tif
+# 例如：200002.tif、200003.tif
+
+# 提取文件名（不含扩展名）
+file_names <- tools::file_path_sans_ext(
+  basename(files)
+)
+
+# 提取文件名中的连续6位数字
+month_keys <- regmatches(
+  file_names,
+  regexpr("[0-9]{6}", file_names)
+)
+
+# 检查是否识别成功
+if (any(nchar(month_keys) != 6)) {
+  stop(
+    "存在无法识别年月的文件，请检查文件名。"
+  )
+}
+
+# 检查月份是否合法
+month_num <- as.numeric(
+  substr(month_keys, 5, 6)
+)
+
+if (any(month_num < 1 | month_num > 12)) {
+  stop("发现非法月份，请检查文件名。")
+}
+
+# 检查重复月份
+if (anyDuplicated(month_keys)) {
+  stop("发现重复月份，请检查输入文件夹。")
+}
+
+# 按年月排序
+ord <- order(
+  as.numeric(month_keys)
+)
+
+files <- files[ord]
+
+month_keys <- month_keys[ord]
+
+# 生成理论月份序列
+expected_keys <- format(
+  dates,
+  "%Y%m"
+)
+
+# 检查缺失月份
+missing_months <- setdiff(
+  expected_keys,
+  month_keys
+)
+
+# 检查多余月份
+extra_months <- setdiff(
+  month_keys,
+  expected_keys
+)
+
+if (length(missing_months) > 0) {
+  
+  stop(
+    paste0(
+      "缺失月份：",
+      paste(missing_months, collapse = ", ")
+    )
+  )
+}
+
+if (length(extra_months) > 0) {
+  
+  stop(
+    paste0(
+      "存在多余月份：",
+      paste(extra_months, collapse = ", ")
+    )
+  )
+}
+
+# 最终核对
+if (!identical(month_keys, expected_keys)) {
+  stop("月份排序或数据匹配存在问题。")
+}
+
+cat("\n月度kNDVI文件检查通过！\n")
+
+cat("文件数量：", length(files), "\n")
+
+cat("第一期：", month_keys[1], "\n")
+
+cat("最后一期：", month_keys[length(month_keys)], "\n")
+
+cat("时间范围：2000.02—2023.12\n")
+
+print(head(basename(files), 6))
+
+print(tail(basename(files), 6))
+
+
+
+# ============== 5. Load raster stack ==============
+
+kndvi <- rast(files)
+
+names(kndvi) <- format(
+  dates,
+  "%Y_%m"
+)
+
+# Check geometry
+for (i in seq_len(nlyr(kndvi))) {
+  
+  if (!compareGeom(
+    kndvi[[1]],
+    kndvi[[i]],
+    stopOnError = FALSE
+  )) {
+    stop(
+      "Raster geometry mismatch at file: ",
+      basename(files[i])
+    )
+  }
+}
+
+cat("Raster stack loaded.\n")
+print(kndvi)
+
+
+# ============== 6. Output directory ==============
+
+out_dir <- choose.dir(
+  caption = "Select output directory"
+)
+
+if (is.na(out_dir)) {
+  stop("No output directory selected.")
+}
+
+dir.create(
+  out_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+
+# ============== 7. Kendall function ==============
+
+kendall_test <- function(y) {
+  
+  y <- as.numeric(y)
+  
+  valid <- which(is.finite(y))
+  
+  if (length(valid) < 3) {
+    return(c(tau = NA_real_, p = NA_real_))
+  }
+  
+  if (length(unique(y[valid])) < 2) {
+    return(c(tau = NA_real_, p = NA_real_))
+  }
+  
+  result <- tryCatch(
+    cor.test(
+      valid,
+      y[valid],
+      method = "kendall",
+      exact = FALSE
+    ),
+    error = function(e) NULL
+  )
+  
+  if (is.null(result)) {
+    return(c(tau = NA_real_, p = NA_real_))
+  }
+  
+  c(
+    tau = unname(result$estimate),
+    p = result$p.value
+  )
+}
+
+
+# ============== 8. Calculate one pixel ==============
+
+calculate_pixel <- function(v, t_window) {
+  
+  v <- as.numeric(v)
+  
+  # Require complete monthly observations
+  if (
+    length(v) != N_MONTHS ||
+    any(!is.finite(v))
+  ) {
+    return(
+      rep(NA_real_, N_ROLL + 6)
+    )
+  }
+  
+  # STL decomposition
+  ts_data <- ts(
+    v,
+    start = c(2000, 2),
+    frequency = 12
+  )
+  
+  stl_result <- tryCatch(
+    stats::stl(
+      ts_data,
+      s.window = S_WINDOW,
+      t.window = t_window
+    ),
+    error = function(e) NULL
+  )
+  
+  if (is.null(stl_result)) {
+    return(
+      rep(NA_real_, N_ROLL + 6)
+    )
+  }
+  
+  # STL remainder
+  residual <- as.numeric(
+    stl_result$time.series[, "remainder"]
+  )
+  
+  # Rolling AR(1)
+  ar_values <- rep(
+    NA_real_,
+    N_ROLL
+  )
+  
+  for (i in seq_len(N_ROLL)) {
+    
+    x <- residual[
+      i:(i + ROLLING_WINDOW - 1)
+    ]
+    
+    if (
+      any(!is.finite(x)) ||
+      sd(x) == 0
+    ) {
+      next
+    }
+    
+    fit <- tryCatch(
+      stats::ar.ols(
+        x,
+        aic = AR_AIC,
+        order.max = AR_ORDER_MAX,
+        demean = AR_DEMEAN,
+        intercept = AR_INTERCEPT
+      ),
+      error = function(e) NULL
+    )
+    
+    if (
+      !is.null(fit) &&
+      length(fit$ar) >= 1
+    ) {
+      ar_values[i] <- as.numeric(
+        fit$ar[1]
+      )
+    }
+  }
+  
+  # Kendall statistics
+  full_result <- kendall_test(
+    ar_values
+  )
+  
+  pre_result <- kendall_test(
+    ar_values[pre_index]
+  )
+  
+  post_result <- kendall_test(
+    ar_values[post_index]
+  )
+  
+  c(
+    ar_values,
+    full_result,
+    pre_result,
+    post_result
+  )
+}
+
+
+# ============== 9. Calculate six windows ==============
+
+results <- list()
+
+for (tw in T_WINDOWS) {
+  
+  cat("\n================================\n")
+  cat("Processing t.window =", tw, "\n")
+  cat("================================\n")
+  
+  out_tif <- file.path(
+    out_dir,
+    paste0(
+      "AR1_twindow",
+      tw,
+      "_new200907.tif"
+    )
+  )
+  
+  r <- terra::app(
+    kndvi,
+    fun = function(v) {
+      calculate_pixel(v, tw)
+    },
+    cores = 1,
+    filename = out_tif,
+    overwrite = TRUE,
+    wopt = list(
+      datatype = "FLT4S",
+      gdal = c("COMPRESS=LZW")
+    )
+  )
+  
+  names(r) <- c(
+    paste0(
+      "AR1_",
+      format(ar_dates, "%Y%m")
+    ),
+    "tau_full",
+    "p_full",
+    "tau_pre",
+    "p_pre",
+    "tau_post",
+    "p_post"
+  )
+  
+  results[[as.character(tw)]] <- r
+  
+  cat(
+    "Saved:",
+    out_tif,
+    "\n"
+  )
+}
+
+
+# ============== 10. Regional mean AR(1) ==============
+
+regional_data <- list()
+
+for (tw in T_WINDOWS) {
+  
+  r <- results[[as.character(tw)]]
+  
+  ar_raster <- r[[
+    seq_len(N_ROLL)
+  ]]
+  
+  regional_mean <- terra::global(
+    ar_raster,
+    fun = "mean",
+    na.rm = TRUE
+  )[, 1]
+  
+  regional_data[[as.character(tw)]] <- data.frame(
+    date = ar_dates,
+    t_window = tw,
+    AR1 = regional_mean
+  )
+}
+
+regional_df <- do.call(
+  rbind,
+  regional_data
+)
+
+write.csv(
+  regional_df,
+  file.path(
+    out_dir,
+    "Regional_mean_AR1_new200907.csv"
+  ),
+  row.names = FALSE
+)
+
+
+# ============== 11. Regional Kendall statistics ==============
+
+regional_tau <- list()
+
+for (tw in T_WINDOWS) {
+  
+  d <- regional_data[[as.character(tw)]]
+  
+  y <- d$AR1
+  
+  full <- kendall_test(y)
+  
+  before <- kendall_test(
+    y[pre_index]
+  )
+  
+  after <- kendall_test(
+    y[post_index]
+  )
+  
+  regional_tau[[as.character(tw)]] <- data.frame(
+    t.window = tw,
+    After = after["tau"],
+    Before = before["tau"],
+    Full = full["tau"],
+    After_p = after["p"],
+    Before_p = before["p"],
+    Full_p = full["p"]
+  )
+}
+
+regional_tau_df <- do.call(
+  rbind,
+  regional_tau
+)
+
+write.csv(
+  regional_tau_df,
+  file.path(
+    out_dir,
+    "kendall_tau_segmented_new200907.csv"
+  ),
+  row.names = FALSE
+)
+
+
+# ============== 12. Pixel-level Kendall CSV ==============
+
+histogram_list <- list()
+
+for (tw in T_WINDOWS) {
+  
+  cat(
+    "\nExtracting pixel Kendall values:",
+    tw,
+    "\n"
+  )
+  
+  r <- results[[as.character(tw)]]
+  
+  tau_pre <- values(
+    r[["tau_pre"]],
+    mat = FALSE
+  )
+  
+  p_pre <- values(
+    r[["p_pre"]],
+    mat = FALSE
+  )
+  
+  tau_post <- values(
+    r[["tau_post"]],
+    mat = FALSE
+  )
+  
+  p_post <- values(
+    r[["p_post"]],
+    mat = FALSE
+  )
+  
+  pre_df <- data.frame(
+    t.window = tw,
+    period = "2000.02-2009.07",
+    kendall_tau = tau_pre,
+    p = p_pre
+  )
+  
+  post_df <- data.frame(
+    t.window = tw,
+    period = "2009.08-2023.12",
+    kendall_tau = tau_post,
+    p = p_post
+  )
+  
+  histogram_list[[as.character(tw)]] <- rbind(
+    pre_df,
+    post_df
+  )
+}
+
+histogram_df <- do.call(
+  rbind,
+  histogram_list
+)
+
+histogram_df <- histogram_df[
+  is.finite(histogram_df$kendall_tau) &
+    is.finite(histogram_df$p),
+]
+
+write.csv(
+  histogram_df,
+  file.path(
+    out_dir,
+    "histogram_source_tau_new200907.csv"
+  ),
+  row.names = FALSE
+)
+
+
+# ============== 13. Summary ==============
+
+sample_summary <- aggregate(
+  kendall_tau ~ t.window + period,
+  data = histogram_df[
+    histogram_df$p < ALPHA,
+  ],
+  FUN = length
+)
+
+names(sample_summary)[3] <- "significant_pixels"
+
+write.csv(
+  sample_summary,
+  file.path(
+    out_dir,
+    "Significant_pixel_counts_new200907.csv"
+  ),
+  row.names = FALSE
+)
+
+
+# ============== 14. Save settings ==============
+
+settings <- data.frame(
+  Parameter = c(
+    "Start",
+    "End",
+    "Breakpoint",
+    "STL_s.window",
+    "STL_t.window",
+    "Rolling_window_months",
+    "AR_order_max",
+    "AR_AIC",
+    "AR_demean",
+    "AR_intercept",
+    "Significance_level"
+  ),
+  Value = c(
+    "2000-02",
+    "2023-12",
+    "2009-07",
+    S_WINDOW,
+    paste(T_WINDOWS, collapse = ","),
+    ROLLING_WINDOW,
+    AR_ORDER_MAX,
+    AR_AIC,
+    AR_DEMEAN,
+    AR_INTERCEPT,
+    ALPHA
+  )
+)
+
+write.csv(
+  settings,
+  file.path(
+    out_dir,
+    "Calculation_settings.csv"
+  ),
+  row.names = FALSE
+)
+
+cat("\n====================================\n")
+cat("All calculations completed.\n")
+cat("Output folder:", out_dir, "\n")
+cat("====================================\n")
