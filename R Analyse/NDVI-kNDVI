@@ -1,0 +1,312 @@
+
+# ============================================================
+# 287个月10km NDVI批量计算kNDVI
+# 研究时段：2000年2月—2023年12月
+# 空间分辨率：10km
+# 固定空间范围：36374个像元
+# 公式：kNDVI = tanh(NDVI^2)
+# ============================================================
+
+library(terra)
+
+# ============================================================
+# 1. 输入输出路径
+# ============================================================
+
+# 已经完成36374像元掩膜裁剪的NDVI
+input_dir <- "E:/NDVI-kNDVI全处理流程/07_10km_NDVI最终掩膜裁剪"
+
+# 最终固定掩膜
+mask_file <- "E:/NDVI-kNDVI全处理流程/06_最终10km分析掩膜/Final_Stable_Vegetation_10km_36374.tif"
+
+# kNDVI输出目录
+output_dir <- "E:/NDVI-kNDVI全处理流程/08_10km_kNDVI"
+
+dir.create(
+  output_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+# ============================================================
+# 2. 读取固定掩膜
+# ============================================================
+
+final_mask <- rast(mask_file)
+
+mask_n <- global(
+  ifel(!is.na(final_mask), 1, 0),
+  "sum",
+  na.rm = TRUE
+)[1,1]
+
+cat("最终掩膜像元数量：", mask_n, "\n")
+
+if (mask_n != 36374) {
+  stop("最终掩膜像元数量不正确！")
+}
+
+# ============================================================
+# 3. 获取287个月NDVI文件
+# ============================================================
+
+files <- list.files(
+  input_dir,
+  pattern = "^NDVI_[0-9]{6}_Albers_10km\\.tif$",
+  full.names = TRUE
+)
+
+files <- sort(files)
+
+cat("NDVI文件数量：", length(files), "\n")
+
+if (length(files) != 287) {
+  stop("NDVI文件数量不是287，请检查输入目录！")
+}
+
+# ============================================================
+# 4. 先检查第一期NDVI
+# ============================================================
+
+test_ndvi <- rast(files[1])
+
+if (!compareGeom(
+  test_ndvi,
+  final_mask,
+  stopOnError = FALSE
+)) {
+  stop("NDVI与最终掩膜空间网格不一致！")
+}
+
+test_range <- global(
+  test_ndvi,
+  c("min", "max"),
+  na.rm = TRUE
+)
+
+cat("\n========== NDVI数值检查 ==========\n")
+print(test_range)
+
+if (
+  test_range[1,1] < -1 ||
+  test_range[1,2] > 1
+) {
+  stop("NDVI数值超出[-1,1]，请检查比例因子或NoData！")
+}
+
+cat("\nNDVI数值正常，开始计算kNDVI。\n")
+
+rm(test_ndvi)
+gc()
+
+# ============================================================
+# 5. 初始化统计表
+# ============================================================
+
+result_table <- data.frame(
+  Month = character(),
+  NDVI_valid_pixels = numeric(),
+  kNDVI_valid_pixels = numeric(),
+  kNDVI_min = numeric(),
+  kNDVI_max = numeric(),
+  Status = character()
+)
+
+# ============================================================
+# 6. 逐月计算kNDVI
+# ============================================================
+
+cat("\n========== 开始批量计算 ==========\n")
+
+for (i in seq_along(files)) {
+
+  # 读取NDVI
+  ndvi <- rast(files[i])[[1]]
+
+  # 检查空间网格
+  if (!compareGeom(
+    ndvi,
+    final_mask,
+    stopOnError = FALSE
+  )) {
+    stop(
+      paste("空间网格不一致：", basename(files[i]))
+    )
+  }
+
+  # 再次应用最终掩膜，确保空间范围一致
+  ndvi <- mask(
+    ndvi,
+    final_mask
+  )
+
+  # 统计NDVI有效像元
+  ndvi_n <- as.numeric(
+    global(
+      ifel(!is.na(ndvi), 1, 0),
+      "sum",
+      na.rm = TRUE
+    )[1,1]
+  )
+
+  # 检查NDVI值域，防止异常填充值进入计算
+  ndvi_range <- global(
+    ndvi,
+    c("min", "max"),
+    na.rm = TRUE
+  )
+
+  if (
+    is.finite(ndvi_range[1,1]) &&
+    (
+      ndvi_range[1,1] < -1 ||
+      ndvi_range[1,2] > 1
+    )
+  ) {
+    stop(
+      paste(
+        "NDVI出现超出[-1,1]的数值：",
+        basename(files[i])
+      )
+    )
+  }
+
+  # ----------------------------------------------------------
+  # kNDVI计算
+  # kNDVI = tanh(NDVI^2)
+  # ----------------------------------------------------------
+
+  kndvi <- app(
+    ndvi,
+    fun = function(x) {
+      tanh(x^2)
+    },
+    filename = file.path(
+      output_dir,
+      sub(
+        "^NDVI_",
+        "kNDVI_",
+        basename(files[i])
+      )
+    ),
+    overwrite = TRUE,
+    wopt = list(
+      datatype = "FLT4S",
+      gdal = c(
+        "COMPRESS=LZW",
+        "TILED=YES"
+      )
+    )
+  )
+
+  # ----------------------------------------------------------
+  # 统计kNDVI
+  # ----------------------------------------------------------
+
+  kndvi_n <- as.numeric(
+    global(
+      ifel(!is.na(kndvi), 1, 0),
+      "sum",
+      na.rm = TRUE
+    )[1,1]
+  )
+
+  kndvi_range <- global(
+    kndvi,
+    c("min", "max"),
+    na.rm = TRUE
+  )
+
+  # 记录结果
+  result_table <- rbind(
+    result_table,
+    data.frame(
+      Month = basename(files[i]),
+      NDVI_valid_pixels = ndvi_n,
+      kNDVI_valid_pixels = kndvi_n,
+      kNDVI_min = kndvi_range[1,1],
+      kNDVI_max = kndvi_range[1,2],
+      Status = ifelse(
+        ndvi_n == 36374 &&
+          kndvi_n == 36374,
+        "PASS",
+        "CHECK"
+      )
+    )
+  )
+
+  # 输出进度
+  cat(
+    sprintf(
+      "进度：%d/%d | %s | 有效像元：%d | kNDVI范围：%.5f—%.5f\n",
+      i,
+      length(files),
+      basename(files[i]),
+      kndvi_n,
+      kndvi_range[1,1],
+      kndvi_range[1,2]
+    )
+  )
+
+  rm(ndvi, kndvi)
+  gc(verbose = FALSE)
+}
+
+# ============================================================
+# 7. 保存统计结果
+# ============================================================
+
+write.csv(
+  result_table,
+  file.path(
+    output_dir,
+    "287个月kNDVI计算统计.csv"
+  ),
+  row.names = FALSE,
+  fileEncoding = "UTF-8"
+)
+
+# ============================================================
+# 8. 最终检查
+# ============================================================
+
+cat("\n====================================\n")
+cat("       287个月kNDVI计算完成\n")
+cat("====================================\n")
+
+cat("处理月份：", nrow(result_table), "\n")
+
+cat(
+  "全部达到122184个有效像元的月份：",
+  sum(result_table$kNDVI_valid_pixels == 36374),
+  "\n"
+)
+
+cat(
+  "存在缺失像元的月份：",
+  sum(result_table$kNDVI_valid_pixels < 36374),
+  "\n"
+)
+
+cat(
+  "kNDVI最小值：",
+  min(result_table$kNDVI_min, na.rm = TRUE),
+  "\n"
+)
+
+cat(
+  "kNDVI最大值：",
+  max(result_table$kNDVI_max, na.rm = TRUE),
+  "\n"
+)
+
+cat(
+  "计算异常月份：",
+  sum(result_table$Status == "CHECK"),
+  "\n"
+)
+
+cat("\n输出目录：\n")
+cat(output_dir, "\n")
+
+cat("\nkNDVI全部处理结束！\n")
