@@ -1,0 +1,228 @@
+
+# ============================================================
+# 287个月10km NDVI批量裁剪
+# 使用最终36374个像元的共同稳定植被掩膜
+# 不重新投影、不聚合、不计算kNDVI
+# ============================================================
+
+library(terra)
+
+# ============================================================
+# 1. 输入输出路径
+# ============================================================
+
+# 287个月原始5km NDVI文件夹
+input_dir <- "E:/NDVI-kNDVI全处理流程/4 10km Albers转换处理/02_Albers_10km"
+
+# 最终122184像元掩膜
+mask_file <- "E:/NDVI-kNDVI全处理流程/5_固定空间范围诊断/287个月完整观测像元.tif"
+
+# 输出文件夹
+output_dir <- "E:/NDVI-kNDVI全处理流程/07_10km_NDVI最终掩膜裁剪"
+
+dir.create(
+  output_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+# ============================================================
+# 2. 读取最终掩膜
+# ============================================================
+
+cat("\n========== 读取最终掩膜 ==========\n")
+
+final_mask <- rast(mask_file)
+
+print(final_mask)
+
+mask_valid <- !is.na(final_mask)
+
+mask_n <- as.numeric(
+  global(
+    ifel(mask_valid, 1, 0),
+    "sum",
+    na.rm = TRUE
+  )[1,1]
+)
+
+cat("\n最终掩膜有效像元：", mask_n, "\n")
+
+if (mask_n != 36374) {
+  stop("错误：最终掩膜不是36374个像元！")
+}
+
+# ============================================================
+# 3. 获取287个月NDVI文件
+# ============================================================
+
+ndvi_files <- list.files(
+  input_dir,
+  pattern = "^NDVI_[0-9]{6}_Albers_5km\\.tif$",
+  full.names = TRUE
+)
+
+ndvi_files <- sort(ndvi_files)
+
+cat("\nNDVI文件数量：", length(ndvi_files), "\n")
+
+if (length(ndvi_files) != 287) {
+  stop("错误：NDVI文件数量不是287，请检查输入目录！")
+}
+
+# ============================================================
+# 4. 逐月裁剪
+# ============================================================
+
+summary_table <- data.frame(
+  Month = character(),
+  Valid_pixels = numeric(),
+  Missing_pixels = numeric(),
+  Status = character()
+)
+
+cat("\n========== 开始批量裁剪 ==========\n")
+
+for (i in seq_along(ndvi_files)) {
+  
+  # 读取当前月份
+  ndvi <- rast(ndvi_files[i])
+  
+  # 只使用NDVI第一波段
+  ndvi <- ndvi[[1]]
+  
+  # 检查空间网格是否一致
+  same_geometry <- compareGeom(
+    ndvi,
+    final_mask,
+    stopOnError = FALSE
+  )
+  
+  if (!same_geometry) {
+    stop(
+      paste(
+        "空间网格不一致，停止处理：",
+        basename(ndvi_files[i])
+      )
+    )
+  }
+  
+  # 使用最终掩膜裁剪
+  ndvi_clipped <- terra::mask(
+    ndvi,
+    final_mask
+  )
+  
+  # 统计有效像元
+  valid_n <- as.numeric(
+    global(
+      ifel(!is.na(ndvi_clipped), 1, 0),
+      "sum",
+      na.rm = TRUE
+    )[1,1]
+  )
+  
+  missing_n <- mask_n - valid_n
+  
+  # 输出文件名
+  output_file <- file.path(
+    output_dir,
+    basename(ndvi_files[i])
+  )
+  
+  # 保存
+  writeRaster(
+    ndvi_clipped,
+    output_file,
+    overwrite = TRUE,
+    datatype = "FLT4S",
+    gdal = c(
+      "COMPRESS=LZW",
+      "TILED=YES"
+    )
+  )
+  
+  # 记录统计
+  summary_table <- rbind(
+    summary_table,
+    data.frame(
+      Month = basename(ndvi_files[i]),
+      Valid_pixels = valid_n,
+      Missing_pixels = missing_n,
+      Status = ifelse(
+        valid_n == mask_n,
+        "PASS",
+        "CHECK"
+      )
+    )
+  )
+  
+  # 输出进度
+  cat(
+    sprintf(
+      "进度：%d/%d | %s | 有效像元：%d | 缺失：%d\n",
+      i,
+      length(ndvi_files),
+      basename(ndvi_files[i]),
+      valid_n,
+      missing_n
+    )
+  )
+  
+  rm(ndvi, ndvi_clipped)
+  
+  gc(verbose = FALSE)
+}
+
+# ============================================================
+# 5. 保存287个月统计表
+# ============================================================
+
+write.csv(
+  summary_table,
+  file.path(
+    output_dir,
+    "287个月NDVI最终裁剪像元统计.csv"
+  ),
+  row.names = FALSE,
+  fileEncoding = "UTF-8"
+)
+
+# ============================================================
+# 6. 最终检查
+# ============================================================
+
+cat("\n====================================\n")
+cat("       287个月NDVI裁剪完成\n")
+cat("====================================\n")
+
+cat("处理月份：", nrow(summary_table), "\n")
+
+cat(
+  "有效像元全部达到36374的月份：",
+  sum(summary_table$Valid_pixels == 36374),
+  "\n"
+)
+
+cat(
+  "仍存在缺失像元的月份：",
+  sum(summary_table$Valid_pixels < 36374),
+  "\n"
+)
+
+cat(
+  "最少有效像元：",
+  min(summary_table$Valid_pixels),
+  "\n"
+)
+
+cat(
+  "最多有效像元：",
+  max(summary_table$Valid_pixels),
+  "\n"
+)
+
+cat("\n输出目录：\n")
+cat(output_dir, "\n")
+
+cat("\n全部处理结束！\n")
