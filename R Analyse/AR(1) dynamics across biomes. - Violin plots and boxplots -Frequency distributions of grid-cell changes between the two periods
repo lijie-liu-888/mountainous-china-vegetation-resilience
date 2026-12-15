@@ -1,0 +1,1079 @@
+
+# ============================================================
+# 中国山区植被韧性：新断点差值计算 + 两张生物群落图
+# 时间：2005.01—2022.12
+# Stage I ：2005.01—2009.07
+# Stage II：2009.08—2022.12
+# AR(1)：60个月滑动窗口
+# STL：t.window = 19
+# ============================================================
+
+rm(list = ls())
+options(repos = c(CRAN = "https://cloud.r-project.org"))
+
+# ===================== 1. 加载依赖包 =====================
+
+need <- c("terra", "data.table", "Kendall",
+          "ggplot2", "cowplot", "grid", "scales")
+
+miss <- need[!need %in% rownames(installed.packages())]
+
+if (length(miss) > 0) {
+  install.packages(miss, dependencies = TRUE)
+}
+
+suppressPackageStartupMessages({
+  library(terra)
+  library(data.table)
+  library(Kendall)
+  library(ggplot2)
+  library(cowplot)
+  library(grid)
+  library(scales)
+})
+
+terraOptions(progress = 1)
+set.seed(2025)
+
+
+# ===================== 2. 路径设置 =====================
+
+# AR(1) 月度数据文件夹
+AR1_PATH <- "H:/photo data/STL.AR(1)时间序列/AR1 win60-t19 2000-2022"
+
+# 10 km 模板
+TEMPLATE <- "H:/photo data/tycj2/yanmo36374.tif"
+
+# 山区边界
+AOI_SHP <- "H:/photo data/shanqv/36374shanqv/roi_clip_to_mask_exact.shp"
+
+# 生物群落栅格
+BIOME_TIF <- "H:/photo data/西南地区森林韧性数据/生物群落相关数据/36374clip/BIOME_in_AOI_10km_clip.tif"
+
+# 差值和趋势计算结果输出目录
+OUT_DIR <- "H:/photo data/西南地区森林韧性数据/驱动力分析计算数据/AR1变量"
+
+# 两张图片输出目录
+FIG_DIR <- "H:/photo data/西南地区森林韧性数据"
+
+dir.create(OUT_DIR, recursive = TRUE, showWarnings = FALSE)
+dir.create(FIG_DIR, recursive = TRUE, showWarnings = FALSE)
+
+
+# ===================== 3. 时间参数 =====================
+
+DATE_START <- as.Date("2005-01-01")
+DATE_BREAK <- as.Date("2009-07-01")
+DATE_STAGE2 <- as.Date("2009-08-01")
+DATE_END <- as.Date("2022-12-01")
+
+ALPHA <- 0.05
+SAMPLE_N <- 50000
+
+# 检查两个时期的月份数量
+EXPECTED_STAGE1 <- 55
+EXPECTED_STAGE2 <- 161
+
+
+
+# ===================== 4. 读取AR1数据并识别日期 =====================
+
+read_ar1_folder <- function(p) {
+  
+  fs <- list.files(
+    p,
+    pattern = "\\.tif(f)?$",
+    full.names = TRUE,
+    ignore.case = TRUE
+  )
+  
+  if (length(fs) == 0) {
+    stop("没有找到AR1 TIF文件，请检查路径！")
+  }
+  
+  # 从实际文件名提取年月，例如200501
+  bn <- tools::file_path_sans_ext(basename(fs))
+  
+  pattern <- "(19|20)[0-9]{2}(0[1-9]|1[0-2])"
+  
+  pos <- regexpr(pattern, bn, perl = TRUE)
+  
+  if (any(pos == -1)) {
+    stop("部分文件名无法识别年月，请检查文件名！")
+  }
+  
+  ym <- regmatches(bn, pos)
+  
+  # 明确指定日期格式，避免charToDate错误
+  dates <- as.Date(
+    paste0(ym, "01"),
+    format = "%Y%m%d"
+  )
+  
+  if (any(is.na(dates))) {
+    stop("日期转换失败，请检查文件名！")
+  }
+  
+  # 按月份排序
+  ord <- order(dates)
+  
+  fs <- fs[ord]
+  dates <- dates[ord]
+  ym <- ym[ord]
+  
+  if (anyDuplicated(dates)) {
+    stop("AR1文件存在重复月份！")
+  }
+  
+  # 读取栅格
+  x <- terra::rast(fs)
+  
+  names(x) <- ym
+  
+  # 输出数据检查
+  cat("\n========== AR1数据检查 ==========\n")
+  cat("文件数量：", length(fs), "\n")
+  cat("起始月份：", min(ym), "\n")
+  cat("结束月份：", max(ym), "\n")
+  
+  cat("首期日期：", format(min(dates)), "\n")
+  cat("末期日期：", format(max(dates)), "\n")
+  
+  expected <- seq(
+    min(dates),
+    max(dates),
+    by = "month"
+  )
+  
+  cat("缺失月份：",
+      length(setdiff(expected, dates)), "\n")
+  
+  cat("重复月份：",
+      anyDuplicated(dates), "\n")
+  
+  return(list(
+    r = x,
+    dates = dates
+  ))
+}
+
+
+# ===================== 5. 读取AR1 =====================
+
+res <- read_ar1_folder(AR1_PATH)
+
+r <- res$r
+dates <- res$dates
+
+
+
+# ===================== 6. 读取模板和研究区 =====================
+
+tpl <- rast(TEMPLATE)
+
+aoi <- vect(AOI_SHP)
+aoi <- project(aoi, crs(tpl))
+
+
+# ===================== 7. 读取并对齐 AR(1) =====================
+
+message("开始读取AR1数据……")
+
+res <- read_ar1_folder(AR1_PATH)
+
+r <- res$r
+dates <- res$dates
+
+if (!compareGeom(r, tpl, stopOnError = FALSE)) {
+  
+  message("正在将AR1数据对齐到模板……")
+  
+  r <- project(r, tpl, method = "bilinear")
+}
+
+r <- crop(r, aoi)
+r <- mask(r, aoi)
+
+# 仅保留2005.01—2022.12
+keep <- dates >= DATE_START & dates <= DATE_END
+
+r <- r[[which(keep)]]
+dates <- dates[keep]
+
+# 检查月份是否完整
+expected_dates <- seq(
+  DATE_START,
+  DATE_END,
+  by = "month"
+)
+
+if (!identical(as.character(dates),
+               as.character(expected_dates))) {
+  
+  stop("2005.01—2022.12的AR1月份不完整，请检查输入数据")
+}
+
+if (nlyr(r) != 216) {
+  stop("AR1有效月份数量不是216，请检查")
+}
+
+message("AR1有效月份：", nlyr(r))
+
+
+# 保存日期对应表
+fwrite(
+  data.table(
+    layer = names(r),
+    date = dates
+  ),
+  file.path(OUT_DIR, "AR1_dates_200501_202212.csv")
+)
+
+
+# ===================== 8. 新断点分期 =====================
+
+idx1 <- which(
+  dates >= DATE_START &
+    dates <= DATE_BREAK
+)
+
+idx2 <- which(
+  dates >= DATE_STAGE2 &
+    dates <= DATE_END
+)
+
+if (length(idx1) != EXPECTED_STAGE1 ||
+    length(idx2) != EXPECTED_STAGE2) {
+  
+  stop("两个时期的月份数量不符合预期")
+}
+
+message("Stage I 月份：", length(idx1))
+message("Stage II 月份：", length(idx2))
+
+
+# ===================== 9. 计算两个时期的平均 AR(1) =====================
+
+message("正在计算第一阶段平均AR1……")
+
+m1 <- mean(
+  r[[idx1]],
+  na.rm = TRUE
+)
+
+message("正在计算第二阶段平均AR1……")
+
+m2 <- mean(
+  r[[idx2]],
+  na.rm = TRUE
+)
+
+
+# ===================== 10. 计算 AR(1) 差值 =====================
+
+message("正在计算两个阶段的AR1差值……")
+
+delta <- m2 - m1
+
+writeRaster(
+  m1,
+  file.path(OUT_DIR, "AR1_mean_StageI_200501_200907.tif"),
+  overwrite = TRUE,
+  datatype = "FLT4S",
+  gdal = c("COMPRESS=LZW")
+)
+
+writeRaster(
+  m2,
+  file.path(OUT_DIR, "AR1_mean_StageII_200908_202212.tif"),
+  overwrite = TRUE,
+  datatype = "FLT4S",
+  gdal = c("COMPRESS=LZW")
+)
+
+writeRaster(
+  delta,
+  file.path(OUT_DIR, "AR1_change_StageII_minus_StageI_200501_202212.tif"),
+  overwrite = TRUE,
+  datatype = "FLT4S",
+  gdal = c("COMPRESS=LZW")
+)
+
+message("两个阶段均值和差值计算完成！")
+
+
+# ===================== 11. 计算 Kendall tau 和 P 值 =====================
+
+# 采用2005.01—2022.12完整AR1序列
+# 不使用2023年数据
+
+.fun_tau <- function(v) {
+  
+  v <- as.numeric(v)
+  v <- v[is.finite(v)]
+  
+  if (length(v) < 3) {
+    return(c(NA_real_, NA_real_))
+  }
+  
+  mk <- tryCatch(
+    Kendall::MannKendall(v),
+    error = function(e) NULL
+  )
+  
+  if (is.null(mk)) {
+    return(c(NA_real_, NA_real_))
+  }
+  
+  c(
+    as.numeric(mk$tau),
+    as.numeric(mk$sl)
+  )
+}
+
+message("开始计算像元尺度Kendall趋势，可能需要较长时间……")
+
+tp <- terra::app(
+  r,
+  fun = .fun_tau
+)
+
+names(tp) <- c("tau", "p")
+
+tau_r <- tp[[1]]
+p_r <- tp[[2]]
+
+writeRaster(
+  tau_r,
+  file.path(OUT_DIR, "AR1_trend_tau_200501_202212.tif"),
+  overwrite = TRUE,
+  datatype = "FLT4S",
+  gdal = c("COMPRESS=LZW")
+)
+
+writeRaster(
+  p_r,
+  file.path(OUT_DIR, "AR1_trend_p_200501_202212.tif"),
+  overwrite = TRUE,
+  datatype = "FLT4S",
+  gdal = c("COMPRESS=LZW")
+)
+
+message("Kendall趋势计算完成！")
+
+
+# ============================================================
+# 第二部分：直接使用计算结果绘制两张图
+# ============================================================
+
+
+# ===================== 12. 生物群落编码 =====================
+
+BIOME_CODES <- c(1, 4, 5, 8, 9, 10, 11, 13)
+
+BIOME_LABELS <- c(
+  "1"  = "TrMBF",
+  "4"  = "TeBF",
+  "5"  = "TeCF",
+  "8"  = "TeGSS",
+  "9"  = "TeSS",
+  "10" = "MGS",
+  "11" = "TUN",
+  "13" = "DXS"
+)
+
+ORDER_BIOME <- c(
+  "All",
+  unname(BIOME_LABELS[as.character(BIOME_CODES)])
+)
+
+
+# ===================== 13. 颜色设置 =====================
+
+COLS_VIOLIN <- c(
+  "All"    = "#4C6472",
+  "TrMBF"  = "#1F78B4",
+  "TeBF"   = "#33A02C",
+  "TeCF"   = "#B2DF8A",
+  "TeGSS"  = "#FDBF6F",
+  "TeSS"   = "#A6CEE3",
+  "MGS"    = "#CAB2D6",
+  "TUN"    = "#FB9A99",
+  "DXS"    = "#E31A1C"
+)
+
+COLS_HIST <- COLS_VIOLIN
+
+
+# ===================== 14. 读取生物群落栅格 =====================
+
+biome_r <- rast(BIOME_TIF)
+
+if (!compareGeom(biome_r, tau_r, stopOnError = FALSE)) {
+  
+  biome_r <- resample(
+    biome_r,
+    tau_r,
+    method = "near"
+  )
+}
+
+if (!compareGeom(delta, tau_r, stopOnError = FALSE)) {
+  
+  delta <- resample(
+    delta,
+    tau_r,
+    method = "bilinear"
+  )
+}
+
+if (!compareGeom(p_r, tau_r, stopOnError = FALSE)) {
+  
+  p_r <- resample(
+    p_r,
+    tau_r,
+    method = "bilinear"
+  )
+}
+
+
+# ===================== 15. 显著性筛选 =====================
+
+tau_sig <- tau_r
+
+tau_sig[
+  p_r > ALPHA | is.na(p_r)
+] <- NA
+
+diff_sig <- delta
+
+diff_sig[
+  p_r > ALPHA | is.na(p_r)
+] <- NA
+
+
+# ===================== 16. 提取绘图数据 =====================
+
+s <- c(
+  tau_sig,
+  diff_sig,
+  biome_r
+)
+
+names(s) <- c(
+  "tau",
+  "diff",
+  "biome"
+)
+
+message("正在提取显著像元数据……")
+
+df <- as.data.frame(
+  s,
+  xy = FALSE,
+  na.rm = TRUE
+)
+
+setDT(df)
+
+df <- df[
+  biome %in% BIOME_CODES &
+    is.finite(tau) &
+    is.finite(diff)
+]
+
+df[, biome_name := unname(
+  BIOME_LABELS[as.character(biome)]
+)]
+
+if (nrow(df) == 0) {
+  stop("没有提取到有效的显著像元，请检查栅格对齐和群落编码")
+}
+
+message("有效显著像元数量：", nrow(df))
+
+
+# ============================================================
+# 图6(a)：生物群落 AR(1) Kendall tau 小提琴图
+# ============================================================
+
+
+# ===================== 17. 图a数据 =====================
+
+dt_a <- df[, .(
+  tau,
+  biome_name
+)]
+
+dt_a_all <- copy(dt_a)
+
+dt_a_all[, biome_name := "All"]
+
+dt_a <- rbindlist(
+  list(dt_a, dt_a_all),
+  use.names = TRUE
+)
+
+dt_a[, biome_name := factor(
+  biome_name,
+  levels = ORDER_BIOME
+)]
+
+# 每个群落抽样50000个，仅用于绘图
+set.seed(2025)
+
+dt_a <- dt_a[
+  ,
+  .SD[sample(.N, min(.N, SAMPLE_N))],
+  by = biome_name
+]
+
+dt_a[, x := as.numeric(biome_name)]
+
+
+# ===================== 18. 构建小提琴形状 =====================
+
+make_violin_poly <- function(
+    dat,
+    width = 0.8,
+    n = 100,
+    adjust = 2
+) {
+  
+  y <- dat$tau
+  y <- y[is.finite(y)]
+  
+  if (length(y) < 5) {
+    return(NULL)
+  }
+  
+  if (sd(y) < 1e-6) {
+    y <- y + rnorm(
+      length(y),
+      0,
+      sd = 1e-4
+    )
+  }
+  
+  d <- density(
+    y,
+    n = n,
+    adjust = adjust
+  )
+  
+  yv <- d$x
+  dens <- d$y
+  
+  dens <- dens / max(dens) * width / 2
+  
+  x_pos <- unique(dat$x)[1]
+  
+  x_right <- x_pos + dens
+  x_left <- x_pos - dens
+  
+  data.frame(
+    x = c(x_left, rev(x_right)),
+    y = c(yv, rev(yv)),
+    biome_name = as.character(dat$biome_name[1])
+  )
+}
+
+vio_list <- lapply(
+  split(dt_a, dt_a$biome_name),
+  make_violin_poly
+)
+
+vio_df <- rbindlist(
+  vio_list,
+  use.names = TRUE
+)
+
+vio_df[, biome_name := factor(
+  biome_name,
+  levels = ORDER_BIOME
+)]
+
+
+# ===================== 19. 正方形箱体 =====================
+
+box_h <- 0.20
+
+box_df <- dt_a[
+  ,
+  .(
+    x = unique(x)[1],
+    ymin = median(tau) - box_h / 2,
+    lower = median(tau) - box_h / 2,
+    middle = median(tau),
+    upper = median(tau) + box_h / 2,
+    ymax = median(tau) + box_h / 2
+  ),
+  by = biome_name
+]
+
+
+# ===================== 20. 绘制图a =====================
+
+p_a <- ggplot() +
+  
+  geom_polygon(
+    data = vio_df,
+    aes(
+      x = x,
+      y = y,
+      group = biome_name,
+      fill = biome_name
+    ),
+    colour = "black",
+    linewidth = 0.4,
+    alpha = 0.9
+  ) +
+  
+  geom_boxplot(
+    data = box_df,
+    aes(
+      x = x,
+      ymin = ymin,
+      lower = lower,
+      middle = middle,
+      upper = upper,
+      ymax = ymax,
+      group = biome_name
+    ),
+    stat = "identity",
+    width = 0.25,
+    outlier.shape = NA,
+    fill = "white",
+    colour = "black",
+    linewidth = 0.4
+  ) +
+  
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    colour = "red",
+    linewidth = 0.6
+  ) +
+  
+  scale_fill_manual(
+    values = COLS_VIOLIN,
+    drop = FALSE,
+    guide = "none"
+  ) +
+  
+  scale_x_continuous(
+    breaks = seq_along(ORDER_BIOME),
+    labels = ORDER_BIOME
+  ) +
+  
+  scale_y_continuous(
+    limits = c(-1.5, 1.5),
+    breaks = seq(-1, 1, by = 0.5),
+    expand = expansion(mult = c(0, 0))
+  ) +
+  
+  ylab("Kendall tau of AR(1)") +
+  xlab("") +
+  
+  theme_classic(
+    base_size = 21,
+    base_family = "Arial"
+  ) +
+  
+  theme(
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1,
+      vjust = 1,
+      face = "bold",
+      size = 21
+    ),
+    
+    axis.text.y = element_text(
+      face = "bold",
+      size = 19
+    ),
+    
+    axis.title.y = element_text(
+      face = "bold",
+      size = 21
+    ),
+    
+    axis.title.x = element_text(
+      face = "bold",
+      size = 18
+    ),
+    
+    # 绘图区四周添加完整边框（上、下、左、右）
+    panel.border = element_rect(
+      colour = "black",
+      fill = NA,
+      linewidth = 1
+    ),
+    # 使用 panel.border 作为完整边框，避免与原坐标轴线重复
+    axis.line = element_blank(),
+    axis.ticks = element_line(linewidth = 0.6),
+    plot.margin = margin(5, 5, 5, 5)
+  )
+
+
+# ============================================================
+# 图6(b)：各生物群落 AR(1) 差值频率分布
+# ============================================================
+
+
+# ===================== 21. 图b数据 =====================
+
+dt_b <- df[, .(
+  diff,
+  biome_name
+)]
+
+dt_b_all <- copy(dt_b)
+
+dt_b_all[, biome_name := "All"]
+
+dt_b_full <- rbindlist(
+  list(dt_b, dt_b_all),
+  use.names = TRUE
+)
+
+dt_b_full[, biome_name := factor(
+  biome_name,
+  levels = ORDER_BIOME
+)]
+
+
+# ===================== 22. 计算各群落统计值 =====================
+
+# 注意：均值和比例使用全部有效显著像元
+# 不使用抽样后的数据计算统计结果
+
+stats_b <- dt_b_full[
+  ,
+  .(
+    pct_neg = mean(diff < 0) * 100,
+    pct_pos = mean(diff > 0) * 100,
+    mean_diff = mean(diff, na.rm = TRUE),
+    n = .N
+  ),
+  by = biome_name
+]
+
+stats_b <- stats_b[
+  match(ORDER_BIOME, as.character(biome_name))
+]
+
+# 保存群落统计表
+fwrite(
+  stats_b,
+  file.path(
+    OUT_DIR,
+    "Fig6b_biome_deltaAR1_statistics.csv"
+  )
+)
+
+
+# ===================== 23. 直方图绘图抽样 =====================
+
+set.seed(2025)
+
+dt_b <- dt_b_full[
+  ,
+  .SD[sample(.N, min(.N, SAMPLE_N))],
+  by = biome_name
+]
+
+
+# ===================== 24. 统一横坐标范围 =====================
+
+x_lim <- quantile(
+  dt_b_full$diff,
+  probs = c(0.01, 0.99),
+  na.rm = TRUE
+)
+
+rng <- x_lim[2] - x_lim[1]
+
+if (!is.finite(rng) || rng <= 0) {
+  stop("差值分布范围异常，无法绘制直方图")
+}
+
+x_lim[1] <- x_lim[1] - 0.05 * rng
+x_lim[2] <- x_lim[2] + 0.05 * rng
+
+binwidth <- (x_lim[2] - x_lim[1]) / 80
+
+
+# ===================== 25. 单个群落直方图函数 =====================
+
+make_hist_panel <- function(
+    grp,
+    is_first,
+    is_last
+) {
+  
+  sub_dt <- dt_b[biome_name == grp]
+  
+  st <- stats_b[
+    as.character(biome_name) == grp
+  ]
+  
+  fillcol <- unname(
+    COLS_HIST[as.character(grp)]
+  )
+  
+  dx <- x_lim[2] - x_lim[1]
+  
+  x_left_anno <- x_lim[1] + 0.05 * dx
+  
+  p <- ggplot(
+    sub_dt,
+    aes(x = diff)
+  ) +
+    
+    geom_histogram(
+      binwidth = binwidth,
+      fill = fillcol,
+      color = "grey20",
+      linewidth = 0.35
+    ) +
+    
+    geom_vline(
+      xintercept = 0,
+      linetype = "dashed",
+      linewidth = 0.4
+    ) +
+    
+    geom_vline(
+      xintercept = st$mean_diff,
+      color = "red",
+      linewidth = 0.4
+    ) +
+    
+    annotate(
+      "text",
+      x = x_left_anno,
+      y = Inf,
+      label = sprintf("%.1f%%", st$pct_neg),
+      hjust = 0,
+      vjust = 2.7,
+      size = 6.0,
+      fontface = "bold"
+    ) +
+    
+    annotate(
+      "text",
+      x = x_lim[2],
+      y = Inf,
+      label = sprintf("%.1f%%", st$pct_pos),
+      hjust = 1,
+      vjust = 2.7,
+      size = 6.0,
+      fontface = "bold"
+    ) +
+    
+    annotate(
+      "text",
+      x = x_left_anno,
+      y = Inf,
+      label = as.character(grp),
+      hjust = 0,
+      vjust = 1.2,
+      size = 6.2,
+      fontface = "bold"
+    ) +
+    
+    scale_x_continuous(
+      limits = x_lim,
+      expand = expansion(mult = c(0, 0))
+    ) +
+    
+    theme_classic(
+      base_size = 13,
+      base_family = "Arial"
+    ) +
+    
+    theme(
+      axis.text = element_text(
+        face = "bold",
+        size = 11
+      ),
+      
+      axis.title.x = element_blank(),
+      axis.title.y = element_blank(),
+      
+      axis.line = element_line(linewidth = 0.7),
+      axis.ticks = element_line(linewidth = 0.5),
+      
+      plot.margin = margin(1, 2, 1, 2),
+      
+      panel.grid = element_blank()
+    )
+  
+  if (grp == "DXS") {
+    
+    p <- p + scale_y_continuous(
+      expand = expansion(mult = c(0, 0.20))
+    )
+  }
+  
+  if (!is_last) {
+    
+    p <- p + theme(
+      axis.text.x = element_blank()
+    )
+  }
+  
+  return(p)
+}
+
+
+# ===================== 26. 生成九个面板 =====================
+
+hist_panels <- list()
+
+n_grp <- length(ORDER_BIOME)
+
+for (i in seq_len(n_grp)) {
+  
+  grp <- ORDER_BIOME[i]
+  
+  is_first <- i == 1
+  is_last <- i == n_grp
+  
+  hist_panels[[grp]] <- make_hist_panel(
+    grp,
+    is_first,
+    is_last
+  )
+}
+
+
+# ===================== 27. 拼接图b =====================
+
+p_b_core <- plot_grid(
+  plotlist = hist_panels,
+  ncol = 1,
+  align = "v",
+  rel_heights = rep(1, n_grp)
+)
+
+p_b <- ggdraw() +
+  
+  draw_plot(
+    p_b_core,
+    x = 0.07,
+    y = 0.08,
+    width = 0.88,
+    height = 0.90
+  ) +
+  
+  draw_label(
+    "Frequency",
+    x = 0.03,
+    y = 0.51,
+    angle = 90,
+    fontface = "bold",
+    size = 21
+  ) +
+  
+  draw_label(
+    "AR(1) (2009.08–2022.12) − AR(1) (2000.02–2009.07)",
+    x = 0.52,
+    y = 0.06,
+    fontface = "bold",
+    size = 16
+  )
+
+
+# ===================== 28. 保存单独图片并自动左右拼接 =====================
+
+out_png_a <- file.path(
+  FIG_DIR,
+  "Fig6a_biome_AR1_Kendall_tau_2005_2022.png"
+)
+
+out_png_b <- file.path(
+  FIG_DIR,
+  "Fig6b_biome_AR1_difference_2005_2022.png"
+)
+
+# 单独保存图a
+# 图a、图b均设置为 200 mm × 220 mm
+ggsave(
+  filename = out_png_a,
+  plot = p_a,
+  width = 200,
+  height = 250,
+  units = "mm",
+  dpi = 900,
+  bg = "white"
+)
+
+# 单独保存图b
+ggsave(
+  filename = out_png_b,
+  plot = p_b,
+  width = 200,
+  height = 220,
+  units = "mm",
+  dpi = 900,
+  bg = "white"
+)
+
+
+# ===================== 29. 将图a和图b自动左右拼接 =====================
+
+# 左侧为图a，右侧为图b；两个面板等宽、等高
+# 自动添加 (a)、(b) 面板标识
+p_ab <- cowplot::plot_grid(
+  p_a,
+  p_b,
+  ncol = 2,
+  rel_widths = c(1, 1),
+  labels = c("(a)", "(b)"),
+  label_size = 22,
+  label_fontface = "bold",
+  label_x = 0.015,
+  label_y = 0.995,
+  hjust = 0,
+  vjust = 1,
+  align = "h",
+  axis = "tb"
+)
+
+# 拼接图输出路径
+out_png_ab <- file.path(
+  FIG_DIR,
+  "Fig6ab_biome_AR1_side_by_side_2005_2022.png"
+)
+
+# 两张原图各宽 200 mm，因此拼接图总宽 400 mm，高 220 mm
+# 如果希望缩小整张拼接图，可适当调小 width，但会同步缩小每个面板
+
+ggsave(
+  filename = out_png_ab,
+  plot = p_ab,
+  width = 400,
+  height = 220,
+  units = "mm",
+  dpi = 900,
+  bg = "white",
+  limitsize = FALSE
+)
+
+
+# ===================== 30. 完成 =====================
+
+print(p_a)
+print(p_b)
+print(p_ab)
+
+message("--------------------------------------")
+message("全部计算和绘图完成！")
+message("AR1差值：", OUT_DIR)
+message("图6(a)：", out_png_a)
+message("图6(b)：", out_png_b)
+message("图6(a)+(b)左右拼接图：", out_png_ab)
+message("--------------------------------------")
