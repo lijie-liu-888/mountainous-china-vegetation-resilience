@@ -4,11 +4,11 @@
 #
 # Required columns:
 #   grid_id, AR1_change, biome_code,
-#   Elevation, CH, SSRD, MAP, PDSI, MAT, SM, VPD, kNDVI, HFP
+#   Elevation, CH, SSRD, MAP, PDSI, MAT, SM, VPD, HFP
 #
 # Predictor convention from archived scripts:
 #   Elevation and CH = static values
-#   SSRD, MAP, PDSI, MAT, SM, VPD, kNDVI, HFP = Stage II minus Stage I
+#   SSRD, MAP, PDSI, MAT, SM, VPD, HFP = Stage II minus Stage I
 #
 # IMPORTANT:
 # The archived scripts use fixed ranger settings (mtry=sqrt(p),
@@ -53,7 +53,7 @@ biome_map <- c(
 )
 
 static_vars <- c("Elevation", "CH")
-dynamic_vars <- c("SSRD", "MAP", "PDSI", "MAT", "SM", "VPD", "kNDVI", "HFP")
+dynamic_vars <- c("SSRD", "MAP", "PDSI", "MAT", "SM", "VPD", "HFP")
 all_vars <- c(static_vars, dynamic_vars)
 
 dt <- data.table::fread(INPUT_CSV)
