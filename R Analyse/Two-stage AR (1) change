@@ -1,0 +1,114 @@
+# ===================== 依赖与设置 =====================
+options(repos = c(CRAN = "https://cloud.r-project.org"))
+need <- c("terra","data.table","Kendall")
+miss <- need[!need %in% rownames(installed.packages())]
+if (length(miss)) install.packages(miss, dependencies = TRUE)
+suppressPackageStartupMessages({ library(terra); library(data.table); library(Kendall) })
+terraOptions(progress = 1)
+
+set.seed(2025)
+
+# ===================== 路径与参数 自行修改 =====================
+# AR1 可以是多波段 tif 或一个放了月度 tif 的文件夹
+AR1_PATH <- "G:/photo data/STL.AR(1)时间序列/AR1_win60_t19/2000-2022"   # 改为你的 AR(1) 路径
+TEMPLATE <- "G:/photo data/tycj2/yanmo36374.tif"              # 也可用 CH 静态作为模板
+AOI_SHP  <- "G:/photo data/shanqv/36374shanqv/roi_clip_to_mask_exact.shp"           # 森林草原边界
+OUT_DIR  <- "G:/photo data/西南地区森林韧性数据/驱动力分析计算数据"                      # 输出目录
+
+# 断点与研究期
+date_start <- as.Date("2005-01-01")   # 你的 AR1 有效起点
+date_break <- as.Date("2009-07-31")   # 第一时期包含此月
+date_end   <- as.Date("2022-12-31")
+
+# 是否同时计算 Kendall 趋势与显著性
+DO_TREND <- TRUE
+
+# ===================== 小工具函数 =====================
+is_dir <- function(p) file.info(p)$isdir %in% TRUE
+
+read_stack <- function(p) {
+  if (is_dir(p)) {
+    fs <- list.files(p, pattern = "\\.tif(f)?$", full.names = TRUE)
+    if (!length(fs)) stop("AR1 目录中未发现 tif")
+    rast(fs)
+  } else {
+    if (!file.exists(p)) stop("未找到文件或目录  ", p)
+    rast(p)
+  }
+}
+
+align_to_tpl <- function(x, tpl, aoi, method = "bilinear") {
+  if (!compareGeom(x, tpl, stopOnError = FALSE)) x <- project(x, tpl, method = method)
+  x <- crop(x, aoi); x <- mask(x, aoi)
+  x
+}
+
+write_tif <- function(x, path) {
+  dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE)
+  writeRaster(x, path, overwrite = TRUE, datatype = "FLT4S", gdal = c("COMPRESS=LZW"))
+  message("写出 ", path)
+}
+
+extract_month_dates <- function(x, start_fallback) {
+  nm <- names(x)
+  # 尝试从图层名解析 YYYYMM 或 YYYY-MM
+  y <- sub(".*?(\\d{4})[._-]?(\\d{2}).*$", "\\1-\\2", nm)
+  ok <- grepl("^\\d{4}-\\d{2}$", y)
+  if (!all(ok)) {
+    # 退路 用起始日期顺延
+    seq(from = as.Date(format(start_fallback, "%Y-%m-01")),
+        by = "1 month", length.out = nlyr(x))
+  } else {
+    as.Date(paste0(y, "-01"))
+  }
+}
+
+# Kendall tau 与 p 值，供 terra::app 调用
+.fun_tau <- function(v) {
+  v <- as.numeric(v)
+  if (all(is.na(v))) return(c(NA_real_, NA_real_))
+  mk <- tryCatch(Kendall::MannKendall(v), error = function(e) NULL)
+  if (is.null(mk))  return(c(NA_real_, NA_real_))
+  c(as.numeric(mk$tau), as.numeric(mk$sl))   # tau 与 p
+}
+
+# ===================== 读取模板与 AOI =====================
+tpl <- rast(TEMPLATE)
+aoi <- vect(AOI_SHP); aoi <- project(aoi, crs(tpl))
+
+# ===================== 读取并对齐 AR1 序列 =====================
+r <- read_stack(AR1_PATH)
+r <- align_to_tpl(r, tpl, aoi, method = "bilinear")
+dates <- extract_month_dates(r, date_start)
+
+# 记录日期
+data.frame(layer = names(r), date = dates) |>
+  fwrite(file.path(OUT_DIR, "AR1_layers_dates.csv"))
+
+# ===================== 分期并计算均值 与 差值 =====================
+idx1 <- which(dates >= as.Date("2005-01-01") & dates <= date_break)
+idx2 <- which(dates >= as.Date("2009-08-01") & dates <= date_end)
+if (length(idx1) == 0 | length(idx2) == 0) stop("时期索引为空 请检查断点与日期")
+
+m1 <- mean(r[[idx1]], na.rm = TRUE)
+m2 <- mean(r[[idx2]], na.rm = TRUE)
+delta <- m2 - m1
+
+# 写出
+dir.create(OUT_DIR, showWarnings = FALSE, recursive = TRUE)
+write_tif(m1,    file.path(OUT_DIR, "AR1_mean_period1_200501_200710.tif"))
+write_tif(m2,    file.path(OUT_DIR, "AR1_mean_period2_200711_202212.tif"))
+write_tif(delta, file.path(OUT_DIR, "AR1_change_2000_2022_1kmAlbers.tif"))
+
+# ===================== 可选 趋势计算 Kendall tau 与显著性 =====================
+if (DO_TREND) {
+  message("开始计算 Kendall tau 与显著性 可能较慢")
+  # 按像元计算 tau 与 p
+  tp <- app(r, fun = .fun_tau)
+  names(tp) <- c("tau","p")
+  tp <- align_to_tpl(tp, tpl, aoi)  # 保险再对齐一次
+  write_tif(tp[[1]], file.path(OUT_DIR, "AR1_trend_tau_200501_202212.tif"))
+  write_tif(tp[[2]], file.path(OUT_DIR, "AR1_trend_p_200501_202212.tif"))
+}
+
+message("全部完成 输出目录 -> ", OUT_DIR)
