@@ -1,0 +1,17 @@
+﻿group,n_samples,biome
+Gain,1178,TrMBF
+Loss,1822,TrMBF
+Loss,1212,TeBF
+Gain,1788,TeBF
+Gain,1054,TeCF
+Loss,1946,TeCF
+Gain,765,TeGSS
+Loss,644,TeGSS
+Gain,49,TeSS
+Loss,12,TeSS
+Loss,2096,MGS
+Gain,904,MGS
+Loss,119,TUN
+Gain,11,TUN
+Loss,424,DXS
+Gain,262,DXS
