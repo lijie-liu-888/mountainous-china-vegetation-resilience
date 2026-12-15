@@ -1,0 +1,981 @@
+
+# ===================== 0) 依赖 =====================
+options(repos = c(CRAN="https://cloud.r-project.org"))
+need <- c("terra","stringr","dplyr","ggplot2","scales","grid","zoo")
+miss <- need[!need %in% rownames(installed.packages())]
+if(length(miss)) install.packages(miss, dependencies=TRUE)
+suppressPackageStartupMessages({
+  library(terra); library(stringr); library(dplyr);
+  library(ggplot2); library(scales); library(grid); library(zoo)
+})
+terraOptions(progress=1, memfrac=0.8, todisk=TRUE)
+
+# ===================== 1) 读取月度 kNDVI =====================
+kndvi_dir <- "E:/photo data"        # 改为你的目录
+# ===================== 0) 依赖 =====================
+options(repos = c(CRAN="https://cloud.r-project.org"))
+need <- c("terra","stringr","dplyr","ggplot2","scales","grid","zoo","pbapply")
+miss <- need[!need %in% rownames(installed.packages())]
+if(length(miss)) install.packages(miss, dependencies=TRUE)
+suppressPackageStartupMessages({
+  library(terra); library(stringr); library(dplyr)
+  library(ggplot2); library(scales); library(grid)
+  library(zoo);    library(pbapply)
+})
+terraOptions(progress=1, memfrac=0.8, todisk=TRUE)  # terra 内置进度
+
+# ===================== 1) 读取月度 kNDVI =====================
+kndvi_dir <- ""    # 改成你的目录
+message("开始读取 kNDVI 月度数据 ", Sys.time())
+
+files <- list.files(kndvi_dir, pattern="\\.tif$", full.names=TRUE)
+stopifnot("未找到任何 kNDVI tif" = length(files) > 0)
+
+ym <- str_extract(basename(files), "(?:19|20)\\d{2}[._-]?\\d{2}")
+ym_clean <- gsub("[^0-9]","", ym)
+ord <- order(ym_clean)
+files <- files[ord]; ym_clean <- ym_clean[ord]
+
+r <- rast(files)
+nL <- nlyr(r)
+
+start_year  <- as.integer(substr(ym_clean[1],1,4))
+start_month <- as.integer(substr(ym_clean[1],5,6))
+
+message("已载入层数 ", nL, "，开始去季节 ", Sys.time())
+
+# ===================== 2) 去季节，得到异常值 =====================
+mo <- as.integer(substr(ym_clean,5,6))
+clims <- lapply(1:12, function(m) mean(r[[which(mo==m)]], na.rm=TRUE))
+clim_stack <- rast(clims)
+clim_full  <- clim_stack[[mo]]
+anoms_base <- r - clim_full
+
+# ===================== 3) 工具函数 =====================
+decimal_year_seq_end <- function(n_layers, s_year, s_month, wl){
+  start_offset <- wl - 1
+  idx <- start_offset + (0:(n_layers - wl))
+  m <- ((s_month - 1 + idx) %% 12) + 1
+  y <- s_year + floor((s_month - 1 + idx) / 12)
+  y + (m - 0.5)/12
+}
+
+# 带进度的滑窗均方差计算
+roll_mean_variance <- function(anoms, wl, s_year, s_month){
+  n <- nlyr(anoms)
+  out_n <- n - wl + 1
+  message("开始长度为 ", wl, " 的滑窗计算，窗口数 ", out_n, " ", Sys.time())
+  
+  pb <- txtProgressBar(min=1, max=out_n, style=3)
+  on.exit(close(pb), add=TRUE)
+  
+  mv <- numeric(out_n)
+  k <- 0L
+  for(i in wl:n){
+    v_rast <- app(anoms[[ (i-wl+1):i ]], var, na.rm=TRUE)
+    mv[ i-wl+1 ] <- as.numeric(global(v_rast, mean, na.rm=TRUE))
+    k <- k + 1L
+    setTxtProgressBar(pb, k)
+  }
+  years <- decimal_year_seq_end(n, s_year, s_month, wl)
+  data.frame(Year = years, MeanVar = mv, stringsAsFactors = FALSE)
+}
+
+# 单个 t.window 的完整流程，含滚动中位数去趋势与进度提示
+compute_series_for_twindow <- function(t_win, wl_month = 60){
+  message("处理 t.window = ", t_win, " 的异常计算 ", Sys.time())
+  
+  detrend_fun <- function(y){
+    tr <- zoo::rollmedian(y, k=t_win, fill=NA, align="center")
+    y - tr
+  }
+  anoms <- app(anoms_base, detrend_fun)   # terra 会显示自身进度
+  
+  out <- roll_mean_variance(anoms, wl_month, start_year, start_month)
+  out$series <- paste0("t.window=", t_win)
+  message("完成 t.window = ", t_win, " ", Sys.time())
+  out
+}
+
+# ===================== 4) 运行全部 t.window（带总体进度） =====================
+t_windows <- c(13,19,25,31,49,73)
+message("开始全部 t.window 运行 ", paste(t_windows, collapse=", "), " ", Sys.time())
+
+dat <- pblapply(t_windows, function(tw) compute_series_for_twindow(tw, wl_month=60))
+dat <- bind_rows(dat)
+dat$series <- factor(dat$series, levels=paste0("t.window=", t_windows))
+
+message("全部计算完成，开始作图 ", Sys.time())
+
+# ===================== 5) 作图，按要求微调 =====================
+cols <- c("#4B0055","#4055C8","#118A84","#06A7A8","#5DC863","#E2E418")
+y_lab <- scales::label_number(accuracy = 0.0001, trim = TRUE)
+
+# 轴范围与刻度
+xlim_vec    <- c(2003, 2027)                       # 左侧留到 2003，右侧延到 2027
+breaks_vec  <- c(2005, 2010, 2015, 2020)           # 只标注到 2020
+labels_vec  <- c("2005","2010","2015","2020")
+
+# 面板标记 a 的位置，随新 x 轴范围计算
+yr_rng <- range(dat$MeanVar, na.rm = TRUE)
+tag_x  <- xlim_vec[1] + 0.02 * diff(xlim_vec)
+tag_y  <- yr_rng[2]   - 0.02 * diff(yr_rng)
+
+p <- ggplot(dat, aes(Year, MeanVar, color = series)) +
+  geom_line(linewidth = 0.4, lineend = "round") +          # 彩色曲线更细
+  scale_color_manual(values = cols, name = NULL) +
+  scale_x_continuous(limits = xlim_vec,
+                     breaks  = breaks_vec,
+                     labels  = labels_vec,
+                     expand  = c(0,0)) +
+  scale_y_continuous(labels = y_lab) +
+  labs(x = "Year", y = "Mean variance") +
+  annotate("text", x = tag_x, y = tag_y, label = "a",
+           fontface = "bold", size = 5) +
+  theme_bw(base_size = 10, base_family = "Arial") +
+  theme(
+    panel.border      = element_rect(colour = "black", linewidth = 1),
+    axis.title        = element_text(size = 12, face = "bold"),
+    axis.text         = element_text(size = 9, face = "bold"),
+    axis.ticks        = element_line(linewidth = 0.5),      # 刻度线稍加粗
+    axis.ticks.length = unit(3, "pt"),
+    axis.line         = element_line(linewidth = 0.6, colour = "black"),
+    panel.grid.major  = element_blank(),
+    panel.grid.minor  = element_blank(),
+    plot.margin       = margin(6, 6, 6, 6),
+    legend.position   = c(0.47, 0.88),
+    legend.direction  = "horizontal",
+    legend.text       = element_text(size = 9.5),
+    legend.key.width  = unit(0.6, "cm"),
+    legend.key.height = unit(0.32, "cm")
+  )
+
+ggsave("Fig_a_mean_variance_by_twindow_progress.png",
+       p, width = 7.8, height = 3.2, dpi = 600)
+
+
+
+# ============================================================
+# Fig. S5 b-g
+# Variance as a complementary indicator of CSD
+#
+# New breakpoint: 2009.07
+#
+# Directly reuse existing VAR TIFFs
+# NO kNDVI recalculation
+# NO STL recalculation
+# NO variance recalculation
+#
+# Only recalculate pixel-level Kendall tau and P values
+# ============================================================
+
+
+# ===================== 0. Packages =====================
+
+pkgs <- c("terra", "Kendall", "data.table")
+
+miss <- pkgs[
+  !pkgs %in% rownames(installed.packages())
+]
+
+if (length(miss) > 0) {
+  install.packages(
+    miss,
+    repos = "https://cloud.r-project.org"
+  )
+}
+
+suppressPackageStartupMessages({
+  library(terra)
+  library(Kendall)
+  library(data.table)
+})
+
+log_time <- function(x) {
+  cat(
+    "\n[",
+    format(Sys.time(), "%H:%M:%S"),
+    "] ",
+    x,
+    "\n",
+    sep = ""
+  )
+}
+
+
+# ===================== 1. Paths and parameters =====================
+
+base_dir <- paste0(
+  "H:/photo data/附件/图6.方差对不同宽度的鲁棒性/",
+  "2VAR_tau_outputs"
+)
+
+# 六种 STL detrending window
+t_window_list <- c(13, 19, 25, 31, 49, 73)
+
+# 对应已有方差 TIFF
+files <- setNames(
+  file.path(
+    base_dir,
+    sprintf(
+      "VAR_wl060_twindow%d.tif",
+      t_window_list
+    )
+  ),
+  as.character(t_window_list)
+)
+
+# 输出目录
+out_dir <- file.path(
+  base_dir,
+  "FigS5_new_breakpoint_200907"
+)
+
+dir.create(
+  out_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+# 新断点
+bp_date <- as.Date("2009-07-01")
+
+# 显著性水平
+alpha <- 0.05
+
+# 检查输入文件
+missing_files <- names(files)[
+  !file.exists(files)
+]
+
+if (length(missing_files) > 0) {
+  stop(
+    "缺少以下TIFF：",
+    paste(missing_files, collapse = ", ")
+  )
+}
+
+
+# ===================== 2. Kendall function =====================
+
+kendall_one <- function(y, time_index) {
+  
+  y <- as.numeric(y)
+  
+  valid <- which(
+    is.finite(y)
+  )
+  
+  if (length(valid) < 3) {
+    return(
+      c(tau = NA_real_, p = NA_real_)
+    )
+  }
+  
+  if (length(unique(y[valid])) < 2) {
+    return(
+      c(tau = NA_real_, p = NA_real_)
+    )
+  }
+  
+  result <- tryCatch(
+    suppressWarnings(
+      Kendall::Kendall(
+        time_index[valid],
+        y[valid]
+      )
+    ),
+    error = function(e) NULL
+  )
+  
+  if (is.null(result)) {
+    return(
+      c(tau = NA_real_, p = NA_real_)
+    )
+  }
+  
+  c(
+    tau = as.numeric(result$tau),
+    p = as.numeric(result$sl)
+  )
+}
+
+
+# ===================== 3. Calculate segmented Kendall tau =====================
+
+calculate_variance_tau <- function(
+    tif_file,
+    tw
+) {
+  
+  log_time(
+    paste0(
+      "Reading variance TIFF: t.window=",
+      tw
+    )
+  )
+  
+  r <- terra::rast(tif_file)
+  
+  # ------------------------------------------------
+  # 3.1 Read dates from TIFF layer names
+  # Example: t200501
+  # ------------------------------------------------
+  
+  layer_names <- names(r)
+  
+  date_strings <- sub(
+    "^t",
+    "",
+    layer_names
+  )
+  
+  dates <- as.Date(
+    paste0(date_strings, "01"),
+    format = "%Y%m%d"
+  )
+  
+  if (anyNA(dates)) {
+    stop(
+      "无法识别TIFF波段日期：t.window=",
+      tw
+    )
+  }
+  
+  # 检查日期连续性
+  expected_dates <- seq(
+    from = dates[1],
+    to = tail(dates, 1),
+    by = "month"
+  )
+  
+  if (!identical(dates, expected_dates)) {
+    stop(
+      "TIFF日期不连续：t.window=",
+      tw
+    )
+  }
+  
+  # ------------------------------------------------
+  # 3.2 Check actual data range
+  # ------------------------------------------------
+  
+  vmin <- terra::global(
+    r,
+    "min",
+    na.rm = TRUE
+  )[, 1]
+  
+  vmax <- terra::global(
+    r,
+    "max",
+    na.rm = TRUE
+  )[, 1]
+  
+  cat("\n--------------------------------------\n")
+  cat("t.window:", tw, "\n")
+  cat("Layers:", nlyr(r), "\n")
+  cat("Date range:",
+      as.character(dates[1]),
+      "to",
+      as.character(tail(dates, 1)),
+      "\n")
+  cat("Minimum:", min(vmin, na.rm = TRUE), "\n")
+  cat("Maximum:", max(vmax, na.rm = TRUE), "\n")
+  
+  # ------------------------------------------------
+  # 3.3 Divide periods using new breakpoint
+  # ------------------------------------------------
+  
+  pre_idx <- which(
+    dates <= bp_date
+  )
+  
+  post_idx <- which(
+    dates > bp_date
+  )
+  
+  if (
+    length(pre_idx) < 3 ||
+    length(post_idx) < 3
+  ) {
+    stop(
+      "断点前后时间点不足：t.window=",
+      tw
+    )
+  }
+  
+  cat(
+    "Before:",
+    as.character(dates[min(pre_idx)]),
+    "to",
+    as.character(dates[max(pre_idx)]),
+    "| n =",
+    length(pre_idx),
+    "\n"
+  )
+  
+  cat(
+    "After:",
+    as.character(dates[min(post_idx)]),
+    "to",
+    as.character(dates[max(post_idx)]),
+    "| n =",
+    length(post_idx),
+    "\n"
+  )
+  
+  # ------------------------------------------------
+  # 3.4 Pixel-level Kendall calculation
+  # ------------------------------------------------
+  
+  calc_fun <- function(ts) {
+    
+    ts <- as.numeric(ts)
+    
+    pre_result <- kendall_one(
+      ts[pre_idx],
+      seq_along(pre_idx)
+    )
+    
+    post_result <- kendall_one(
+      ts[post_idx],
+      seq_along(post_idx)
+    )
+    
+    c(
+      tau_pre = pre_result["tau"],
+      p_pre = pre_result["p"],
+      tau_post = post_result["tau"],
+      p_post = post_result["p"]
+    )
+  }
+  
+  log_time(
+    paste0(
+      "Calculating Kendall tau: t.window=",
+      tw
+    )
+  )
+  
+  # 输出四波段统计结果
+  out_tif <- file.path(
+    out_dir,
+    paste0(
+      "Kendall_tau_VAR_twindow",
+      tw,
+      "_BP200907.tif"
+    )
+  )
+  
+  RES <- terra::app(
+    r,
+    fun = calc_fun,
+    cores = 1,
+    filename = out_tif,
+    overwrite = TRUE,
+    wopt = list(
+      datatype = "FLT4S",
+      gdal = c("COMPRESS=LZW")
+    )
+  )
+  
+  names(RES) <- c(
+    "tau_pre",
+    "p_pre",
+    "tau_post",
+    "p_post"
+  )
+  
+  # ------------------------------------------------
+  # 3.5 Extract pixel statistics
+  # ------------------------------------------------
+  
+  M <- terra::values(
+    RES,
+    mat = TRUE
+  )
+  
+  df <- data.table(
+    cell_id = seq_len(nrow(M)),
+    tau_pre = M[, 1],
+    p_pre = M[, 2],
+    tau_post = M[, 3],
+    p_post = M[, 4]
+  )
+  
+  pre <- df[
+    is.finite(tau_pre) &
+      is.finite(p_pre)
+  ]
+  
+  post <- df[
+    is.finite(tau_post) &
+      is.finite(p_post)
+  ]
+  
+  # 显著像元
+  pre_sig <- pre[
+    p_pre < alpha
+  ]
+  
+  post_sig <- post[
+    p_post < alpha
+  ]
+  
+  # ------------------------------------------------
+  # 3.6 Save all pixel-level statistics
+  # ------------------------------------------------
+  
+  fwrite(
+    df,
+    file.path(
+      out_dir,
+      paste0(
+        "tau_VAR_pixels_twindow",
+        tw,
+        "_all_BP200907.csv"
+      )
+    )
+  )
+  
+  # 保存显著像元
+  sig_df <- rbind(
+    data.table(
+      tau = pre_sig$tau_pre,
+      p = pre_sig$p_pre,
+      period = "2005.01-2009.07",
+      sig = TRUE
+    ),
+    
+    data.table(
+      tau = post_sig$tau_post,
+      p = post_sig$p_post,
+      period = "2009.08-2023.12",
+      sig = TRUE
+    )
+  )
+  
+  sig_df[, t_window := tw]
+  
+  fwrite(
+    sig_df,
+    file.path(
+      out_dir,
+      paste0(
+        "tau_VAR_pixels_twindow",
+        tw,
+        "_p05_BP200907.csv"
+      )
+    )
+  )
+  
+  # ------------------------------------------------
+  # 3.7 Histogram vectors
+  # ------------------------------------------------
+  
+  tau_vectors <- list(
+    pre = pre_sig$tau_pre,
+    post = post_sig$tau_post
+  )
+  
+  # 统计结果
+  diagnostic <- data.frame(
+    t_window = tw,
+    n_layers = nlyr(r),
+    before_start = as.character(dates[min(pre_idx)]),
+    before_end = as.character(dates[max(pre_idx)]),
+    before_n = length(pre_idx),
+    after_start = as.character(dates[min(post_idx)]),
+    after_end = as.character(dates[max(post_idx)]),
+    after_n = length(post_idx),
+    before_valid = nrow(pre),
+    after_valid = nrow(post),
+    before_sig = nrow(pre_sig),
+    after_sig = nrow(post_sig)
+  )
+  
+  print(diagnostic)
+  
+  log_time(
+    paste0(
+      "Completed t.window=",
+      tw
+    )
+  )
+  
+  list(
+    vectors = tau_vectors,
+    diagnostic = diagnostic
+  )
+}
+
+
+# ===================== 4. Calculate six windows =====================
+
+res_tau <- list()
+
+for (tw in t_window_list) {
+  
+  nm <- as.character(tw)
+  
+  res_tau[[nm]] <- calculate_variance_tau(
+    tif_file = files[[nm]],
+    tw = tw
+  )
+  
+}
+
+# 汇总统计
+diagnostic_all <- rbindlist(
+  lapply(
+    res_tau,
+    function(x) x$diagnostic
+  )
+)
+
+fwrite(
+  diagnostic_all,
+  file.path(
+    out_dir,
+    "Kendall_diagnostic_all_twindows_BP200907.csv"
+  )
+)
+
+cat("\n========== Statistical summary ==========\n")
+print(diagnostic_all)
+
+
+# ===================== 5. Save histogram data =====================
+
+tau_by_tw <- lapply(
+  res_tau,
+  function(x) x$vectors
+)
+
+saveRDS(
+  tau_by_tw,
+  file.path(
+    out_dir,
+    "tau_hist_inputs_all_twindows_BP200907.rds"
+  )
+)
+
+
+# ===================== 6. Original histogram settings =====================
+
+brks <- seq(
+  -1,
+  1,
+  by = 0.05
+)
+
+x_lims <- c(-1, 1)
+
+# 计算实际最大柱高
+ymax_raw <- 0
+
+for (nm in names(tau_by_tw)) {
+  
+  ymax_raw <- max(
+    ymax_raw,
+    
+    hist(
+      tau_by_tw[[nm]]$pre,
+      breaks = brks,
+      plot = FALSE
+    )$counts,
+    
+    hist(
+      tau_by_tw[[nm]]$post,
+      breaks = brks,
+      plot = FALSE
+    )$counts,
+    
+    na.rm = TRUE
+  )
+  
+}
+
+# 按原图固定纵轴上限
+ymax <- 2450
+
+if (ymax_raw > ymax) {
+  warning(
+    "实际柱高超过2450，请适当调大ymax。"
+  )
+}
+
+# 原图刻度
+ytick <- seq(
+  0,
+  ymax,
+  by = 300
+)
+
+
+# ===================== 7. Original colors =====================
+
+fill_post <- grDevices::adjustcolor(
+  "#3CB6B6",
+  alpha.f = 0.66
+)
+
+bord_post <- "black"
+
+fill_pre <- grDevices::adjustcolor(
+  "#D08B45",
+  alpha.f = 0.66
+)
+
+bord_pre <- "black"
+
+
+# ===================== 8. Original plotting function =====================
+
+plot_one <- function(
+    vlist,
+    tw_label,
+    panel_letter = NULL
+) {
+  
+  h_pre <- hist(
+    vlist$pre,
+    breaks = brks,
+    plot = FALSE
+  )
+  
+  h_post <- hist(
+    vlist$post,
+    breaks = brks,
+    plot = FALSE
+  )
+  
+  y_pad_bottom <- ceiling(
+    0.03 * ymax
+  )
+  
+  y_pad_top <- ceiling(
+    0.03 * ymax
+  )
+  
+  plot(
+    NA,
+    xlim = x_lims,
+    ylim = c(
+      -y_pad_bottom,
+      ymax + y_pad_top
+    ),
+    xlab = "",
+    ylab = "",
+    xaxt = "n",
+    yaxt = "n",
+    frame.plot = TRUE
+  )
+  
+  axis(
+    1,
+    at = seq(-1, 1, by = 0.5),
+    labels = sprintf(
+      "%.1f",
+      seq(-1, 1, by = 0.5)
+    ),
+    lwd = 1.0,
+    lwd.ticks = 1.0,
+    cex.axis = 0.9
+  )
+  
+  axis(
+    2,
+    at = ytick,
+    labels = format(
+      ytick,
+      big.mark = ","
+    ),
+    las = 1,
+    lwd = 1.0,
+    lwd.ticks = 1.0,
+    cex.axis = 0.9
+  )
+  
+  # Y轴标题
+  mtext(
+    "Frequency",
+    side = 2,
+    line = 2.6,
+    cex = 1.3,
+    font = 2
+  )
+  
+  # X轴标题
+  mtext(
+    expression(
+      bold(
+        Variance ~ Kendall ~ tau ~ "(P<0.05)"
+      )
+    ),
+    side = 1,
+    line = 2.2,
+    cex = 1
+  )
+  
+  # 零值参考线
+  abline(
+    v = 0,
+    lty = 2,
+    lwd = 1.0,
+    col = "grey35"
+  )
+  
+  wbin <- diff(
+    h_pre$breaks
+  )[1]
+  
+  # ================= 两阶段绘图顺序 =================
+  
+  # 先画断点前（黄棕色，底层）
+  rect(
+    h_pre$mids - 0.5 * wbin,
+    0,
+    h_pre$mids + 0.5 * wbin,
+    h_pre$counts,
+    col = fill_pre,
+    border = bord_pre,
+    lwd = 0.9
+  )
+  
+  # 再画断点后（青绿色，上层）
+  rect(
+    h_post$mids - 0.5 * wbin,
+    0,
+    h_post$mids + 0.5 * wbin,
+    h_post$counts,
+    col = fill_post,
+    border = bord_post,
+    lwd = 0.9
+  )
+  
+  # 标题
+  mtext(
+    sprintf(
+      "t.window=%s",
+      tw_label
+    ),
+    side = 3,
+    line = 0.6,
+    cex = 0.95,
+    font = 2
+  )
+  
+  # 面板字母 b-g
+  if (!is.null(panel_letter)) {
+    
+    mtext(
+      panel_letter,
+      side = 3,
+      adj = 0.02,
+      line = 0.6,
+      cex = 1.0,
+      font = 2
+    )
+    
+  }
+  
+  # 原图图例样式
+  pt_cex_sq <- 17 / par("ps")
+  
+  legend(
+    "topright",
+    bty = "n",
+    inset = 0.02,
+    
+    legend = c(
+      "2005.01–2009.07",
+      "2009.08–2023.12"
+    ),
+    
+    pch = 22,
+    
+    pt.cex = pt_cex_sq,
+    
+    pt.bg = c(
+      fill_pre,
+      fill_post
+    ),
+    
+    col = "black",
+    
+    cex = 1.1,
+    x.intersp = 1,
+    y.intersp = 1
+  )
+  
+}
+
+
+# ===================== 9. Draw six-panel figure =====================
+
+out_png <- file.path(
+  out_dir,
+  "Fig_S5_variance_twindow6_BP200907.png"
+)
+
+png(
+  out_png,
+  width = 2200,
+  height = 1350,
+  res = 300,
+  pointsize = 7
+)
+
+op <- par(
+  mfrow = c(2, 3),
+  mar = c(3.6, 4.4, 2.2, 1.6),
+  mgp = c(2.0, 0.35, 0),
+  tcl = -0.2,
+  xaxs = "i",
+  yaxs = "i",
+  lwd = 1.1
+)
+
+letters_pan <- letters[2:7]
+
+for (i in seq_along(t_window_list)) {
+  
+  tw <- t_window_list[i]
+  
+  plot_one(
+    tau_by_tw[[as.character(tw)]],
+    tw_label = tw,
+    panel_letter = letters_pan[i]
+  )
+  
+}
+
+par(op)
+
+dev.off()
+
+
+# ===================== 10. Final report =====================
+
+cat("\n")
+cat("============================================\n")
+cat("Fig. S5 b-g completed!\n")
+cat("New breakpoint: 2009.07\n")
+cat("Variance TIFFs reused: 6 windows\n")
+cat("STL recalculation: NO\n")
+cat("Variance recalculation: NO\n")
+cat("Kendall tau recalculation: YES\n")
+cat("============================================\n")
+
+cat(
+  "\nSaved figure:\n",
+  normalizePath(
+    out_png,
+    winslash = "/"
+  ),
+  "\n"
+)
+
+print(diagnostic_all)
