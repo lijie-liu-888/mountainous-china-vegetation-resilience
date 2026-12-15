@@ -1,0 +1,153 @@
+
+# ============================================================
+# 287个月NDVI批量预处理
+# MODIS MOD13A3 V6.1
+# 时间：2000.02—2023.12
+# ============================================================
+
+library(terra)
+library(data.table)
+
+# 1. 输入输出路径
+ndvi_dir <- "F:/原始GEE数据/1km MODI13A3 NDVI 6.1（2000.2-2023.12）"
+
+out_dir <- "F:/NDVI-kNDVI全处理流程/3 全部预处理/01_NDVI_scaled"
+
+dir.create(
+  out_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+# 2. 获取原始影像
+files <- list.files(
+  ndvi_dir,
+  pattern = "^MOD13A3_NDVI_QA_[0-9]{4}_[0-9]{2}\\.tif$",
+  full.names = TRUE,
+  ignore.case = TRUE
+)
+
+if (length(files) != 287) {
+  stop("原始NDVI影像数量不是287张！")
+}
+
+# 3. 提取年月并排序
+year_month <- sub(
+  "^MOD13A3_NDVI_QA_([0-9]{4}_[0-9]{2})\\.tif$",
+  "\\1",
+  basename(files),
+  ignore.case = TRUE
+)
+
+file_table <- data.table(
+  path = files,
+  month = year_month
+)
+
+setorder(file_table, month)
+
+# 检查月份
+expected_months <- format(
+  seq(
+    as.Date("2000-02-01"),
+    as.Date("2023-12-01"),
+    by = "month"
+  ),
+  "%Y_%m"
+)
+
+if (!identical(file_table$month, expected_months)) {
+  stop("月份存在缺失或重复！")
+}
+
+# 4. 批量处理287个月
+for (i in seq_len(287)) {
+
+  cat(
+    "\n正在处理：",
+    file_table$month[i],
+    "（",
+    i,
+    "/287）\n"
+  )
+
+  # 读取原始双波段影像
+  r <- rast(file_table$path[i])
+
+  # 提取第一波段NDVI
+  ndvi_raw <- r[[1]]
+
+  # 检查原始数值
+  raw_range <- global(
+    ndvi_raw,
+    c("min", "max"),
+    na.rm = TRUE
+  )
+
+  raw_min <- raw_range[1, 1]
+  raw_max <- raw_range[1, 2]
+
+  if (
+    !all(is.finite(c(raw_min, raw_max))) ||
+    (raw_min >= -1 && raw_max <= 1)
+  ) {
+    stop(
+      paste("原始数据异常或已经缩放：",
+            file_table$month[i])
+    )
+  }
+
+  # NDVI标准化
+  ndvi_scaled <- app(
+    ndvi_raw,
+    fun = function(v) {
+      ifelse(
+        is.finite(v) &
+          v >= -2000 &
+          v <= 10000,
+        v * 0.0001,
+        NA_real_
+      )
+    }
+  )
+
+  # 设置波段名称
+  ym6 <- gsub("_", "", file_table$month[i])
+
+  names(ndvi_scaled) <- paste0(
+    "NDVI_", ym6
+  )
+
+  # 输出文件
+  output_file <- file.path(
+    out_dir,
+    paste0(
+      "NDVI_",
+      ym6,
+      "_scaled.tif"
+    )
+  )
+
+  writeRaster(
+    ndvi_scaled,
+    filename = output_file,
+    overwrite = TRUE,
+    datatype = "FLT4S",
+    NAflag = -9999,
+    gdal = c(
+      "COMPRESS=LZW",
+      "TILED=YES",
+      "BIGTIFF=IF_SAFER"
+    )
+  )
+
+  cat("完成：", output_file, "\n")
+
+  rm(r, ndvi_raw, ndvi_scaled)
+  gc(verbose = FALSE)
+}
+
+cat("\n================================\n")
+cat("287个月NDVI预处理全部完成！\n")
+cat("输出目录：", out_dir, "\n")
+cat("================================\n")
