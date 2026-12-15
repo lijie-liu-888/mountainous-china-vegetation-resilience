@@ -1,0 +1,833 @@
+# ===================== 6) 从现有 VAR 时间栈生成图2 =====================
+# 路径，改成放 VAR_wl***_twindow19.tif 的文件夹
+var_dir <- "E:/photo data/附件/图7.方差对不同长度窗口鲁棒性/VAR_tau_outputs/var.csv.tif"   # ← 按你的目录改
+
+# 四个窗口的文件名
+f_wl60  <- file.path(var_dir, "VAR_wl060_twindow19.tif")
+f_wl84  <- file.path(var_dir, "VAR_wl084_twindow19.tif")
+f_wl120 <- file.path(var_dir, "VAR_wl120_twindow19.tif")
+f_wl144 <- file.path(var_dir, "VAR_wl144_twindow19.tif")
+stopifnot(file.exists(f_wl60), file.exists(f_wl84),
+          file.exists(f_wl120), file.exists(f_wl144))
+
+series_from_var <- function(var_file, wl_label){
+  r  <- terra::rast(var_file)
+  mv <- as.numeric(terra::global(r, mean, na.rm = TRUE)[,1])
+  nm <- names(r)
+  if (all(grepl("^t\\d{6}$", nm))) {
+    yy <- as.integer(substr(nm, 2, 5))
+    mm <- as.integer(substr(nm, 6, 7))
+    yr <- yy + (mm - 0.5) / 12
+  } else {
+    start <- 2000
+    yr <- start + seq_along(mv) / 12
+  }
+  data.frame(
+    Year    = yr,
+    MeanVar = mv,
+    series  = paste0("window length(wl)=", wl_label),
+    stringsAsFactors = FALSE
+  )
+}
+
+dat <- dplyr::bind_rows(
+  series_from_var(f_wl60,  "60"),
+  series_from_var(f_wl84,  "84"),
+  series_from_var(f_wl120, "120"),
+  series_from_var(f_wl144, "144")
+)
+
+cols <- c(
+  "window length(wl)=60"  = "#06A7A8",
+  "window length(wl)=84"  = "#E2E418",
+  "window length(wl)=120" = "#4B0055",
+  "window length(wl)=144" = "#4055C8"
+)
+y_lab <- scales::label_number(accuracy = 0.0001, trim = TRUE)
+
+xlim_vec   <- c(2004, 2025)
+breaks_vec <- c(2005, 2010, 2015, 2020)
+labels_vec <- c("2005","2010","2015","2020")
+
+yr_rng <- range(dat$MeanVar, na.rm = TRUE)
+tag_x  <- xlim_vec[1] + 0.02 * diff(xlim_vec)
+tag_y  <- yr_rng[2]   - 0.02 * diff(yr_rng)
+
+p <- ggplot(dat, aes(Year, MeanVar, color = series)) +
+  geom_line(linewidth = 0.5, lineend = "round") +
+  scale_color_manual(values = cols, name = NULL) +
+  scale_x_continuous(limits = xlim_vec,
+                     breaks  = breaks_vec,
+                     labels  = labels_vec,
+                     expand  = c(0,0)) +
+  # 改动一：y 轴下限扩到 0.0007，不标注 0.0007
+  scale_y_continuous(labels = y_lab,
+                     limits = c(0.0007, 0.00125),
+                     breaks = seq(0.0008, 0.0012, by = 0.0001)) +
+  labs(x = "Year", y = "Mean variance") +
+  annotate("text", x = tag_x, y = tag_y, label = "a",
+           fontface = "bold", size = 3) +
+  theme_bw(base_size = 9) +
+  theme(
+    panel.border      = element_rect(colour = "black", linewidth = 1),
+    axis.title        = element_text(size = 11, face = "bold"),
+    axis.text         = element_text(size = 8,  face = "bold"),
+    axis.ticks        = element_line(linewidth = 0.5),
+    axis.ticks.length = unit(3, "pt"),
+    axis.line         = element_line(linewidth = 0.6, colour = "black"),
+    panel.grid.major  = element_blank(),
+    panel.grid.minor  = element_blank(),
+    plot.margin       = margin(6, 6, 6, 6),
+    # 改动二：图例放到左上角，且在方框线以内
+    legend.position      = c(0.08, 0.92),
+    legend.justification = c(0, 1),
+    legend.direction     = "vertical",
+    legend.text          = element_text(size = 8),
+    legend.key.width     = unit(0.6, "cm"),
+    legend.key.height    = unit(0.32, "cm")
+  )
+
+ggsave(file.path(var_dir, "Fig2_mean_variance_by_wl.png"),
+       p, width = 7.8, height = 3.2, dpi = 600)
+
+ggsave(file.path(var_dir, "Fig2_mean_variance_by_wl.pdf"),
+       p, width = 7.8, height = 3.2,
+       device = grDevices::cairo_pdf, family = "Arial")
+
+
+# ============================================================
+# Fig. S6 b-c
+# 仅重新计算新断点下的 Kendall tau 和 P 值
+# Breakpoint: 2009.07
+# wl: 60, 84
+# STL t.window = 19
+# ============================================================
+
+library(terra)
+library(data.table)
+library(Kendall)
+
+# ================= 1. 路径 =================
+
+base_dir <- paste0(
+  "H:/photo data/附件/",
+  "图7.方差对不同长度窗口鲁棒性/",
+  "VAR_tau_outputs/var.csv.tif"
+)
+
+out_dir <- file.path(
+  base_dir,
+  "FigS6_new_breakpoint_200907"
+)
+
+dir.create(
+  out_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+# 四种窗口对应的已有方差 TIFF
+files <- setNames(
+  file.path(
+    base_dir,
+    sprintf(
+      "VAR_wl%03d_twindow19.tif",
+      c(60, 84)
+    )
+  ),
+  c("60", "84")
+)
+
+# 检查文件
+if (any(!file.exists(files))) {
+  stop(
+    "以下文件不存在：\n",
+    paste(files[!file.exists(files)], collapse = "\n")
+  )
+}
+
+# ================= 2. 新断点 =================
+
+# 断点前：2005.01—2009.07
+# 断点后：2009.08—2023.12
+
+break_date <- as.Date("2009-07-01")
+
+# ================= 3. Kendall计算函数 =================
+
+kendall_fun <- function(x) {
+  
+  x <- as.numeric(x)
+  
+  x <- x[is.finite(x)]
+  
+  if (length(x) < 3 ||
+      length(unique(x)) < 2) {
+    return(c(NA_real_, NA_real_))
+  }
+  
+  z <- tryCatch(
+    suppressWarnings(
+      Kendall::Kendall(
+        seq_along(x),
+        x
+      )
+    ),
+    error = function(e) NULL
+  )
+  
+  if (is.null(z)) {
+    return(c(NA_real_, NA_real_))
+  }
+  
+  c(
+    as.numeric(z$tau),
+    as.numeric(z$sl)
+  )
+}
+
+# ================= 4. 逐窗口计算 =================
+
+results <- list()
+diagnostic <- list()
+
+for (wl in names(files)) {
+  
+  cat("\n====================================\n")
+  cat("开始计算 wl =", wl, "\n")
+  cat("====================================\n")
+  
+  r <- terra::rast(files[[wl]])
+  
+  # 读取波段日期：t200501
+  layer_names <- names(r)
+  
+  if (!all(grepl("^t[0-9]{6}$", layer_names))) {
+    stop("波段名称格式不正确：", wl)
+  }
+  
+  dates <- as.Date(
+    paste0(
+      substring(layer_names, 2),
+      "01"
+    ),
+    format = "%Y%m%d"
+  )
+  
+  if (anyNA(dates)) {
+    stop("日期识别失败：", wl)
+  }
+  
+  # 断点前后索引
+  pre_idx <- which(dates <= break_date)
+  post_idx <- which(dates > break_date)
+  
+  cat(
+    "前期：", min(dates[pre_idx]),
+    "至", max(dates[pre_idx]),
+    "，", length(pre_idx), "个月\n"
+  )
+  
+  cat(
+    "后期：", min(dates[post_idx]),
+    "至", max(dates[post_idx]),
+    "，", length(post_idx), "个月\n"
+  )
+  
+  if (length(pre_idx) < 3 ||
+      length(post_idx) < 3) {
+    stop("断点前后数据不足：", wl)
+  }
+  
+  # 检查空间信息
+  if (wl == "60") {
+    template <- r
+  } else {
+    if (!compareGeom(
+      template[[1]],
+      r[[1]],
+      stopOnError = FALSE
+    )) {
+      stop("不同窗口的栅格空间范围不一致：", wl)
+    }
+  }
+  
+  # 前期 Kendall
+  cat("计算前期 Kendall tau...\n")
+  
+  pre_r <- terra::app(
+    r[[pre_idx]],
+    fun = kendall_fun,
+    cores = 1
+  )
+  
+  names(pre_r) <- c("tau", "p")
+  
+  # 后期 Kendall
+  cat("计算后期 Kendall tau...\n")
+  
+  post_r <- terra::app(
+    r[[post_idx]],
+    fun = kendall_fun,
+    cores = 1
+  )
+  
+  names(post_r) <- c("tau", "p")
+  
+  # 提取结果
+  pre_mat <- terra::values(
+    pre_r,
+    mat = TRUE
+  )
+  
+  post_mat <- terra::values(
+    post_r,
+    mat = TRUE
+  )
+  
+  # 显著像元
+  pre_sig <- is.finite(pre_mat[, 1]) &
+    is.finite(pre_mat[, 2]) &
+    pre_mat[, 2] < 0.05
+  
+  post_sig <- is.finite(post_mat[, 1]) &
+    is.finite(post_mat[, 2]) &
+    post_mat[, 2] < 0.05
+  
+  # 保存供原绘图代码使用的数据结构
+  results[[wl]] <- list(
+    pre = pre_mat[pre_sig, 1],
+    post = post_mat[post_sig, 1]
+  )
+  
+  # 保存完整像元统计结果
+  all_dt <- rbindlist(
+    list(
+      data.table(
+        cell_id = seq_len(nrow(pre_mat)),
+        tau = pre_mat[, 1],
+        p = pre_mat[, 2],
+        period = "pre",
+        wl = as.integer(wl)
+      ),
+      data.table(
+        cell_id = seq_len(nrow(post_mat)),
+        tau = post_mat[, 1],
+        p = post_mat[, 2],
+        period = "post",
+        wl = as.integer(wl)
+      )
+    )
+  )
+  
+  fwrite(
+    all_dt,
+    file.path(
+      out_dir,
+      paste0(
+        "tau_VAR_wl",
+        wl,
+        "_BP200907.csv"
+      )
+    )
+  )
+  
+  # 保存诊断
+  diagnostic[[wl]] <- data.table(
+    wl = as.integer(wl),
+    layers = nlyr(r),
+    pre_start = as.character(min(dates[pre_idx])),
+    pre_end = as.character(max(dates[pre_idx])),
+    pre_n = length(pre_idx),
+    post_start = as.character(min(dates[post_idx])),
+    post_end = as.character(max(dates[post_idx])),
+    post_n = length(post_idx),
+    pre_valid = sum(is.finite(pre_mat[, 1])),
+    post_valid = sum(is.finite(post_mat[, 1])),
+    pre_sig = sum(pre_sig),
+    post_sig = sum(post_sig)
+  )
+  
+  cat(
+    "wl =", wl,
+    "完成！前期显著像元：", sum(pre_sig),
+    "；后期显著像元：", sum(post_sig),
+    "\n"
+  )
+  
+  rm(r, pre_r, post_r, pre_mat, post_mat)
+  gc()
+}
+
+# ================= 5. 保存全部结果 =================
+
+diagnostic_all <- rbindlist(diagnostic)
+
+fwrite(
+  diagnostic_all,
+  file.path(
+    out_dir,
+    "FigS6_diagnostic_BP200907.csv"
+  )
+)
+
+saveRDS(
+  results,
+  file.path(
+    out_dir,
+    "FigS6_tau_hist_inputs_BP200907.rds"
+  )
+)
+
+# ================= 6. 汇总检查 =================
+
+cat("\n")
+cat("============================================\n")
+cat("四种窗口 Kendall 计算全部完成！\n")
+cat("新断点：2009.07\n")
+cat("============================================\n")
+
+print(diagnostic_all)
+
+cat("\nRDS保存位置：\n")
+
+cat(
+  file.path(
+    out_dir,
+    "FigS6_tau_hist_inputs_BP200907.rds"
+  ),
+  "\n"
+)
+
+
+
+
+
+
+
+
+
+# ============================================================
+# Fig. S6 (b-c)
+# Sensitivity of variance trends to moving-window length
+# Window lengths: 60 and 84 months
+# Breakpoint: 2009.07
+# Only plotting; NO recalculation
+# ============================================================
+
+
+# ================= 1. 路径与读取数据 =================
+
+library(data.table)
+
+out_dir <- "H:/photo data/附件/图7.方差对不同长度窗口鲁棒性/VAR_tau_outputs/var.csv.tif/FigS6_new_breakpoint_200907"
+
+rds_file <- file.path(
+  out_dir,
+  "FigS6_tau_hist_inputs_BP200907.rds"
+)
+
+if (!file.exists(rds_file)) {
+  stop("找不到RDS文件，请检查路径：", rds_file)
+}
+
+tau_vecs <- readRDS(rds_file)
+
+wl_list <- c("60", "84")
+
+# 检查数据
+for (wl in wl_list) {
+  
+  if (is.null(tau_vecs[[wl]])) {
+    stop("缺少窗口数据：", wl)
+  }
+  
+  cat(
+    "\nWindow:", wl,
+    "\nPre:", length(tau_vecs[[wl]]$pre),
+    "\nPost:", length(tau_vecs[[wl]]$post),
+    "\n"
+  )
+}
+
+
+# ================= 2. Kendall tau数据检查 =================
+
+for (wl in wl_list) {
+  
+  for (period in c("pre", "post")) {
+    
+    x <- tau_vecs[[wl]][[period]]
+    
+    # 删除非有限值
+    x <- x[is.finite(x)]
+    
+    # 检查理论范围
+    if (any(x < -1 - 1e-6 | x > 1 + 1e-6)) {
+      stop(
+        "Kendall tau超出[-1,1]：",
+        wl, "-", period
+      )
+    }
+    
+    # 修正浮点数精度误差
+    x[x < -1] <- -1
+    x[x > 1] <- 1
+    
+    tau_vecs[[wl]][[period]] <- x
+  }
+}
+
+
+# ================= 3. 直方图参数 =================
+
+# X轴范围
+x_lims <- c(-1, 1)
+
+# 直方图分箱
+brks <- seq(-1.025, 1.025, by = 0.05)
+
+# ------------------------------------------------
+# 颜色设置
+# 断点前：黄棕色（底层）
+# 断点后：青绿色（上层）
+# ------------------------------------------------
+
+fill_pre <- grDevices::adjustcolor(
+  "#D08B45",
+  alpha.f = 0.70
+)
+
+bord_pre <- "black"
+
+
+fill_post <- grDevices::adjustcolor(
+  "#3CB6B6",
+  alpha.f = 0.70
+)
+
+bord_post <- "black"
+
+
+# ================= 4. 统一Y轴范围 =================
+
+max_count <- 0
+
+for (wl in wl_list) {
+  
+  h_pre <- hist(
+    tau_vecs[[wl]]$pre,
+    breaks = brks,
+    plot = FALSE
+  )
+  
+  h_post <- hist(
+    tau_vecs[[wl]]$post,
+    breaks = brks,
+    plot = FALSE
+  )
+  
+  max_count <- max(
+    max_count,
+    h_pre$counts,
+    h_post$counts
+  )
+}
+
+# Y轴上限，向上取整至500的倍数
+# 固定Y轴刻度：0—2000
+ymax <- 2000
+
+yticks <- seq(0, 2000, by = 500)
+
+cat("\n============================\n")
+cat("Maximum frequency:", max_count, "\n")
+cat("Y-axis maximum:", ymax, "\n")
+cat("============================\n")
+
+
+# ================= 5. 单个窗口绘图函数 =================
+
+plot_one <- function(wl, panel_letter) {
+  
+  # 读取前后期数据
+  h_pre <- hist(
+    tau_vecs[[wl]]$pre,
+    breaks = brks,
+    plot = FALSE
+  )
+  
+  h_post <- hist(
+    tau_vecs[[wl]]$post,
+    breaks = brks,
+    plot = FALSE
+  )
+  
+  # 柱宽
+  wbin <- diff(h_pre$breaks)[1]
+  
+  # 确保分箱一致
+  stopifnot(
+    isTRUE(all.equal(
+      h_pre$breaks,
+      h_post$breaks
+    ))
+  )
+  
+  
+  # ---------------- 底板 ----------------
+  
+  plot(
+    NA,
+    xlim = x_lims,
+    ylim = c(0, ymax * 1.06),
+    xlab = "",
+    ylab = "",
+    xaxt = "n",
+    yaxt = "n",
+    frame.plot = TRUE
+  )
+  
+  
+  # ---------------- X轴 ----------------
+  
+  axis(
+    1,
+    at = seq(-1, 1, by = 0.5),
+    labels = sprintf(
+      "%.1f",
+      seq(-1, 1, by = 0.5)
+    ),
+    lwd = 1.0,
+    lwd.ticks = 1.0,
+    cex.axis = 0.85
+  )
+  
+  
+  # ---------------- Y轴 ----------------
+  
+  axis(
+    2,
+    at = yticks,
+    labels = format(
+      yticks,
+      big.mark = ","
+    ),
+    las = 1,
+    lwd = 1.0,
+    lwd.ticks = 1.0,
+    cex.axis = 0.85
+  )
+  
+  
+  # ---------------- 坐标轴标题 ----------------
+  
+  mtext(
+    "Frequency",
+    side = 2,
+    line = 2.6,
+    cex = 0.95
+  )
+  
+  mtext(
+    expression(
+      "Variance Kendall " *
+        tau *
+        " (P < 0.05)"
+    ),
+    side = 1,
+    line = 2.2,
+    cex = 0.95
+  )
+  
+  
+  # ---------------- 零值参考线 ----------------
+  
+  abline(
+    v = 0,
+    lty = 2,
+    lwd = 1.0,
+    col = "grey35"
+  )
+  
+  
+  # =================================================
+  # 绘图顺序非常重要
+  # 先画断点前（黄棕色，底层）
+  # 再画断点后（青绿色，上层）
+  # =================================================
+  
+  
+  # ---------------- 第一层：断点前 ----------------
+  
+  rect(
+    h_pre$mids - 0.5 * wbin,
+    0,
+    h_pre$mids + 0.5 * wbin,
+    h_pre$counts,
+    
+    col = fill_pre,
+    border = bord_pre,
+    lwd = 0.9
+  )
+  
+  
+  # ---------------- 第二层：断点后 ----------------
+  
+  rect(
+    h_post$mids - 0.5 * wbin,
+    0,
+    h_post$mids + 0.5 * wbin,
+    h_post$counts,
+    
+    col = fill_post,
+    border = bord_post,
+    lwd = 0.9
+  )
+  
+  
+  # ---------------- 窗口长度标题 ----------------
+  
+  mtext(
+    sprintf(
+      "window length (wl)=%s",
+      wl
+    ),
+    side = 3,
+    line = 0.6,
+    cex = 0.9,
+    font = 2
+  )
+  
+  
+  # ---------------- 面板编号 ----------------
+  
+  mtext(
+    panel_letter,
+    side = 3,
+    adj = 0.02,
+    line = 0.6,
+    cex = 1.0,
+    font = 2
+  )
+  
+  
+  # ---------------- 图例 ----------------
+  
+  legend(
+    "topleft",
+    inset = 0.08,
+    bty = "n",
+    
+    legend = c(
+      "2000.02–2009.07",
+      "2009.08–2023.12"
+    ),
+    
+    fill = c(
+      fill_pre,
+      fill_post
+    ),
+    
+    border = c(
+      bord_pre,
+      bord_post
+    ),
+    
+    cex = 0.72,
+    x.intersp = 0.5,
+    y.intersp = 0.85
+  )
+  
+}
+
+
+# ================= 6. 输出绘图 =================
+
+out_png <- file.path(
+  out_dir,
+  "Fig_S6_bc_wl60_84_BP200907.png"
+)
+
+dir.create(
+  dirname(out_png),
+  showWarnings = FALSE,
+  recursive = TRUE
+)
+
+png(
+  out_png,
+  width = 1800,
+  height = 900,
+  res = 300,
+  pointsize = 7
+)
+
+
+# 绘图参数
+op <- par(
+  mfrow = c(1, 2),
+  
+  mar = c(3.6, 4.4, 2.2, 1.6),
+  
+  mgp = c(2.0, 0.35, 0),
+  
+  tcl = -0.2,
+  
+  xaxs = "i",
+  yaxs = "i",
+  
+  lwd = 1.1,
+  
+  cex.axis = 0.9,
+  cex.lab = 0.85
+)
+
+
+# b：60个月窗口
+plot_one(
+  wl = "60",
+  panel_letter = "b"
+)
+
+
+# c：84个月窗口
+plot_one(
+  wl = "84",
+  panel_letter = "c"
+)
+
+
+# 关闭设备
+par(op)
+dev.off()
+
+
+# ================= 7. 最终报告 =================
+
+cat("\n")
+cat("========================================\n")
+cat("Fig. S6 b-c completed!\n")
+cat("----------------------------------------\n")
+cat("Panel b: 60-month window\n")
+cat("Panel c: 84-month window\n")
+cat("----------------------------------------\n")
+cat("Breakpoint: 2009.07\n")
+cat("Pre: 2000.02–2009.07\n")
+cat("Post: 2009.08–2023.12\n")
+cat("----------------------------------------\n")
+cat("Pre: Brown #D08B45 (bottom layer)\n")
+cat("Post: Teal #3CB6B6 (top layer)\n")
+cat("----------------------------------------\n")
+cat("Kendall recalculation: NO\n")
+cat("Variance recalculation: NO\n")
+cat("========================================\n")
+
+cat(
+  "\nSaved figure:\n",
+  normalizePath(
+    out_png,
+    winslash = "/"
+  ),
+  "\n"
+)
