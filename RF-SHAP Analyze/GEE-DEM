@@ -1,0 +1,58 @@
+
+/***** ===== 0) 必改：你的资产与导出文件夹 ===== *****/
+var AOI_MASK_ASSET = 'users/你的ID/China_Mountains_mask_albers';
+var OUT_FOLDER     = 'DEM_10km_SRTM';
+
+/***** ===== 1) 读取掩膜并固定10 km Albers投影 ===== *****/
+var aoiMask = ee.Image(AOI_MASK_ASSET);
+var REGION  = aoiMask.geometry();
+var PROJ10K = aoiMask.projection().atScale(10000);
+
+/***** ===== 2) 读取SRTM静态高程数据 ===== *****/
+
+var demRaw = ee.Image('USGS/SRTMGL1_003')
+  .select('elevation');
+
+/***** ===== 3) 从30 m聚合至10 km Albers ===== *****/
+
+var dem10k = demRaw
+  .reduceResolution({
+    reducer: ee.Reducer.mean(),
+    maxPixels: 262144
+  })
+  .reproject({
+    crs: PROJ10K
+  })
+  .clip(REGION)
+  .updateMask(aoiMask.gt(0))
+  .rename('Elevation_m');
+
+/***** ===== 4) 导出DEM ===== *****/
+
+Export.image.toDrive({
+  image: dem10k.toFloat(),
+  description: 'SRTM_Elevation_10km',
+  folder: OUT_FOLDER,
+  fileNamePrefix: 'SRTM_Elevation_10km',
+  region: REGION,
+  scale: 10000,
+  maxPixels: 1e13
+});
+
+/***** ===== 5) 预览与质量检查 ===== *****/
+
+Map.centerObject(REGION, 5);
+
+Map.addLayer(
+  dem10k,
+  {
+    min: 0,
+    max: 4000,
+    palette: ['#edf8e9', '#bae4b3',
+              '#74c476', '#238b45', '#00441b']
+  },
+  'SRTM Elevation 10km'
+);
+
+print('SRTM原始数据', demRaw);
+print('10km DEM结果', dem10k);
