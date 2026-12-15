@@ -1,0 +1,387 @@
+
+# ============================================================
+# 10km kNDVI逐像元STL分解与残差提取
+# 时间：2000.02—2023.12
+# 像元：36374
+# STL: s.window="periodic"
+#      t.window=19
+# ============================================================
+
+library(terra)
+
+terraOptions(
+  progress = 1,
+  memfrac = 0.7,
+  todisk = TRUE
+)
+
+# ============================================================
+# 1. 路径设置
+# ============================================================
+
+# 原始287个月kNDVI
+input_dir <- "E:/NDVI-kNDVI全处理流程/08_10km_kNDVI"
+
+# 36374像元最终掩膜
+mask_file <- "E:/NDVI-kNDVI全处理流程/06_最终5km分析掩膜/Final_Stable_Vegetation_10km_36374.tif"
+
+# 输出目录
+output_dir <- "E:/NDVI-kNDVI全处理流程/10_10km_STL残差"
+
+dir.create(
+  output_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+# ============================================================
+# 2. 建立时间序列
+# ============================================================
+
+dates <- seq(
+  as.Date("2000-02-01"),
+  as.Date("2023-12-01"),
+  by = "month"
+)
+
+months <- format(dates, "%Y%m")
+
+if (length(months) != 287) {
+  stop("时间序列长度不是287！")
+}
+
+# ============================================================
+# 3. 自动匹配287个月kNDVI文件
+# ============================================================
+
+files <- file.path(
+  input_dir,
+  paste0(
+    "kNDVI_",
+    months,
+    "_Albers_10km.tif"
+  )
+)
+
+if (!all(file.exists(files))) {
+  stop("存在缺失的kNDVI文件，请检查输入目录！")
+}
+
+cat("287个月kNDVI文件全部找到！\n")
+
+# ============================================================
+# 4. 读取掩膜和时间序列
+# ============================================================
+
+mask <- rast(mask_file)
+
+mask_n <- as.numeric(
+  global(
+    ifel(!is.na(mask), 1, 0),
+    "sum",
+    na.rm = TRUE
+  )[1, 1]
+)
+
+cat("最终掩膜像元：", mask_n, "\n")
+
+if (mask_n != 36374) {
+  stop("最终掩膜像元数量错误！")
+}
+
+cat("\n正在读取287个月kNDVI……\n")
+
+kndvi <- rast(files)
+
+names(kndvi) <- months
+
+if (nlyr(kndvi) != 287) {
+  stop("kNDVI波段数量不正确！")
+}
+
+# 检查空间网格
+if (!compareGeom(
+  kndvi[[1]],
+  mask,
+  stopOnError = FALSE
+)) {
+  stop("kNDVI与最终掩膜空间网格不一致！")
+}
+
+# ============================================================
+# 5. 检查每个月有效像元数量
+# ============================================================
+
+cat("\n========== STL输入数据检查 ==========\n")
+
+valid_counts <- as.numeric(
+  global(
+    !is.na(kndvi),
+    "sum",
+    na.rm = TRUE
+  )[, 1]
+)
+
+cat(
+  "每月有效像元最少数量：",
+  min(valid_counts),
+  "\n"
+)
+
+cat(
+  "每月有效像元最多数量：",
+  max(valid_counts),
+  "\n"
+)
+
+if (!all(valid_counts == 36374)) {
+  stop("存在月份有效像元不是36374，暂时停止STL！")
+}
+
+# 检查kNDVI数值范围
+k_range <- global(
+  kndvi,
+  c("min", "max"),
+  na.rm = TRUE
+)
+
+cat(
+  "kNDVI最小值：",
+  min(k_range[, 1]),
+  "\n"
+)
+
+cat(
+  "kNDVI最大值：",
+  max(k_range[, 2]),
+  "\n"
+)
+
+if (
+  min(k_range[, 1]) < -1e-6 ||
+  max(k_range[, 2]) > tanh(1) + 1e-5
+) {
+  stop("kNDVI数值超出理论范围，请检查输入数据！")
+}
+
+cat("\n输入数据检查通过！\n")
+
+# ============================================================
+# 6. 定义逐像元STL函数
+# ============================================================
+
+stl_function <- function(x) {
+
+  # 输入必须为287个月
+  if (length(x) != 287) {
+    return(rep(NA_real_, 287))
+  }
+
+  # 不完整序列不进行STL
+  if (any(!is.finite(x))) {
+    return(rep(NA_real_, 287))
+  }
+
+  # STL分解
+  result <- tryCatch({
+
+    fit <- stats::stl(
+      ts(
+        x,
+        start = c(2000, 2),
+        frequency = 12
+      ),
+      s.window = "periodic",
+      t.window = 19
+    )
+
+    # 提取残差
+    as.numeric(
+      fit$time.series[, "remainder"]
+    )
+
+  }, error = function(e) {
+
+    rep(NA_real_, 287)
+
+  })
+
+  return(result)
+}
+
+# ============================================================
+# 7. 执行STL分解
+# ============================================================
+
+output_file <- file.path(
+  output_dir,
+  "kNDVI_STL_Remainder_10km_36374.tif"
+)
+
+cat("\n====================================\n")
+cat("开始逐像元STL分解\n")
+cat("总像元：36374\n")
+cat("总月份：287\n")
+cat("季节窗口：periodic\n")
+cat("趋势窗口：19\n")
+cat("====================================\n")
+
+residual <- terra::app(
+  kndvi,
+  fun = stl_function,
+  filename = output_file,
+  overwrite = TRUE,
+  cores = 1,
+  wopt = list(
+    datatype = "FLT4S",
+    gdal = c(
+      "COMPRESS=LZW",
+      "TILED=YES",
+      "BIGTIFF=YES"
+    )
+  )
+)
+
+# ============================================================
+# 8. 检查输出
+# ============================================================
+
+cat("\nSTL计算结束，开始核验……\n")
+
+# 重新读取输出文件
+residual <- rast(output_file)
+
+cat("\n========== STL残差信息 ==========\n")
+
+print(residual)
+
+# 检查波段数量
+if (nlyr(residual) != 287) {
+  stop("STL残差波段数量不等于287！")
+}
+
+# 检查空间网格
+if (!compareGeom(
+  residual[[1]],
+  mask,
+  stopOnError = FALSE
+)) {
+  stop("STL残差空间网格不一致！")
+}
+
+# 检查每个月有效像元
+residual_counts <- as.numeric(
+  global(
+    !is.na(residual),
+    "sum",
+    na.rm = TRUE
+  )[, 1]
+)
+
+cat(
+  "\n残差有效像元最少数量：",
+  min(residual_counts),
+  "\n"
+)
+
+cat(
+  "残差有效像元最多数量：",
+  max(residual_counts),
+  "\n"
+)
+
+# 检查残差数值范围
+residual_range <- global(
+  residual,
+  c("min", "max", "mean"),
+  na.rm = TRUE
+)
+
+cat(
+  "残差最小值：",
+  min(residual_range[, 1]),
+  "\n"
+)
+
+cat(
+  "残差最大值：",
+  max(residual_range[, 2]),
+  "\n"
+)
+
+# ============================================================
+# 9. 保存287个月残差统计表
+# ============================================================
+
+residual_stats <- data.frame(
+  Month = months,
+  Valid_pixels = residual_counts,
+  Missing_pixels = 36374 - residual_counts,
+  Min = residual_range[, 1],
+  Max = residual_range[, 2],
+  Mean = residual_range[, 3]
+)
+
+write.csv(
+  residual_stats,
+  file.path(
+    output_dir,
+    "287个月STL残差统计.csv"
+  ),
+  row.names = FALSE,
+  fileEncoding = "UTF-8"
+)
+
+# 保存波段对应月份
+write.csv(
+  data.frame(
+    Band = 1:287,
+    Month = months
+  ),
+  file.path(
+    output_dir,
+    "STL残差波段时间对应表.csv"
+  ),
+  row.names = FALSE,
+  fileEncoding = "UTF-8"
+)
+
+# ============================================================
+# 10. 最终判断
+# ============================================================
+
+cat("\n====================================\n")
+cat("       STL分解最终检查\n")
+cat("====================================\n")
+
+cat("残差波段数量：", nlyr(residual), "\n")
+
+cat(
+  "全部达到122184个有效像元的月份：",
+  sum(residual_counts == 36374),
+  "\n"
+)
+
+cat(
+  "存在缺失的月份：",
+  sum(residual_counts < 36374),
+  "\n"
+)
+
+if (
+  nlyr(residual) == 287 &&
+  all(residual_counts == 36374)
+) {
+
+  cat("\nPASS：287个月STL残差全部生成成功！\n")
+
+} else {
+
+  cat("\nWARNING：部分像元STL计算失败，请检查统计表！\n")
+
+}
+
+cat("\n输出文件：\n")
+cat(output_file, "\n")
+
+cat("\nSTL分解全部结束！\n")
