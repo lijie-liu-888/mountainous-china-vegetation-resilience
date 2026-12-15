@@ -1,0 +1,578 @@
+
+# ============================================================
+# Figure 2: Six Kendall's Tau raster maps
+# Breakpoint: July 2009
+#
+# kNDVI:
+# Full:   2000-02 ~ 2023-12 (287 months)
+# Stage I: 2000-02 ~ 2009-07 (114 months)
+# Stage II: 2009-08 ~ 2023-12 (173 months)
+#
+# AR(1):
+# Full:   2005-01 ~ 2023-12 (228 months)
+# Stage I: 2005-01 ~ 2009-07 (55 months)
+# Stage II: 2009-08 ~ 2023-12 (173 months)
+#
+# Method: Kendall's tau (Mann-Kendall test)
+# Significance: P <= 0.05
+# Output: Six significant Kendall's Tau GeoTIFFs
+# ============================================================
+
+
+# ============================================================
+# 0. 加载R包
+# ============================================================
+
+if (!requireNamespace("terra", quietly = TRUE)) {
+  install.packages("terra")
+}
+
+if (!requireNamespace("Kendall", quietly = TRUE)) {
+  install.packages("Kendall")
+}
+
+library(terra)
+library(Kendall)
+
+terraOptions(progress = 1)
+
+
+# ============================================================
+# 1. 设置输入输出路径
+# ============================================================
+
+# kNDVI月度栅格文件夹
+kndvi_dir <- "E:/请修改/kNDVI_monthly"
+
+# AR(1)月度栅格文件夹
+ar1_dir <- "E:/请修改/AR1_monthly"
+
+# 六张Tau结果输出文件夹
+output_dir <- "E:/请修改/200907_恢复版六张TIF/01_Tau数值"
+
+dir.create(
+  output_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+# 显著性阈值
+P_THRESHOLD <- 0.05
+
+# 断点月份
+BREAKPOINT <- as.Date("2009-07-01")
+
+
+# ============================================================
+# 2. 建立月度日期序列
+# ============================================================
+
+# kNDVI：2000-02 ~ 2023-12
+k_dates <- seq(
+  as.Date("2000-02-01"),
+  as.Date("2023-12-01"),
+  by = "month"
+)
+
+# AR(1)：2005-01 ~ 2023-12
+ar_dates <- seq(
+  as.Date("2005-01-01"),
+  as.Date("2023-12-01"),
+  by = "month"
+)
+
+cat("\n========== 时间序列检查 ==========\n")
+
+cat("kNDVI总月份：", length(k_dates), "\n")
+cat("AR(1)总月份：", length(ar_dates), "\n")
+
+
+# ============================================================
+# 3. 自动识别每个月的输入TIF
+# ============================================================
+
+find_monthly_files <- function(
+    folder,
+    keyword,
+    dates
+) {
+
+  if (!dir.exists(folder)) {
+    stop(paste("输入文件夹不存在：", folder))
+  }
+
+  all_files <- list.files(
+    folder,
+    pattern = "\\.tif(f)?$",
+    full.names = TRUE,
+    recursive = FALSE,
+    ignore.case = TRUE
+  )
+
+  if (length(all_files) == 0) {
+    stop(paste("文件夹中没有TIF：", folder))
+  }
+
+  result <- character(length(dates))
+
+  for (i in seq_along(dates)) {
+
+    yy <- format(dates[i], "%Y")
+    mm <- format(dates[i], "%m")
+
+    # 兼容：
+    # 200002
+    # 2000_02
+    # 2000-02
+
+    date_pattern <- paste0(
+      yy,
+      "[-_]?",
+      mm
+    )
+
+    hit <- all_files[
+      grepl(
+        keyword,
+        basename(all_files),
+        ignore.case = TRUE
+      ) &
+      grepl(
+        date_pattern,
+        basename(all_files),
+        perl = TRUE
+      )
+    ]
+
+    if (length(hit) == 0) {
+      stop(
+        paste(
+          "缺少月份文件：",
+          yy, mm,
+          "\n文件夹：", folder
+        )
+      )
+    }
+
+    if (length(hit) > 1) {
+      stop(
+        paste(
+          "同一个月份匹配到多个文件，请检查：",
+          yy, mm,
+          "\n",
+          paste(basename(hit), collapse = "\n")
+        )
+      )
+    }
+
+    result[i] <- hit
+  }
+
+  return(result)
+}
+
+
+# ============================================================
+# 4. 获取287张kNDVI和228张AR(1)
+# ============================================================
+
+cat("\n========== 识别kNDVI文件 ==========\n")
+
+k_files <- find_monthly_files(
+  folder = kndvi_dir,
+  keyword = "kNDVI",
+  dates = k_dates
+)
+
+cat("kNDVI文件数量：", length(k_files), "\n")
+
+
+cat("\n========== 识别AR(1)文件 ==========\n")
+
+ar_files <- find_monthly_files(
+  folder = ar1_dir,
+  keyword = "AR1",
+  dates = ar_dates
+)
+
+cat("AR(1)文件数量：", length(ar_files), "\n")
+
+
+# ============================================================
+# 5. 检查输入栅格空间一致性
+# ============================================================
+
+check_geometry <- function(files, label) {
+
+  reference <- rast(files[1])
+
+  cat("\n检查", label, "空间参数...\n")
+
+  for (i in seq_along(files)) {
+
+    current <- rast(files[i])
+
+    if (nlyr(current) != 1) {
+      stop(
+        paste("发现非单波段栅格：", files[i])
+      )
+    }
+
+    ok <- compareGeom(
+      reference,
+      current,
+      stopOnError = FALSE
+    )
+
+    if (!isTRUE(ok)) {
+      stop(
+        paste(
+          label,
+          "空间参数不一致：",
+          basename(files[i])
+        )
+      )
+    }
+  }
+
+  cat(label, "空间一致性检查通过！\n")
+
+  return(invisible(TRUE))
+}
+
+
+check_geometry(k_files, "kNDVI")
+check_geometry(ar_files, "AR1")
+
+
+# ============================================================
+# 6. 读取月度栅格序列
+# ============================================================
+
+cat("\n开始构建kNDVI时间序列...\n")
+
+k_stack <- rast(k_files)
+
+cat("\n开始构建AR(1)时间序列...\n")
+
+ar_stack <- rast(ar_files)
+
+
+# 检查kNDVI和AR(1)是否使用同一空间网格
+
+if (!isTRUE(
+  compareGeom(
+    k_stack[[1]],
+    ar_stack[[1]],
+    stopOnError = FALSE
+  )
+)) {
+  stop("kNDVI和AR(1)空间网格不一致，请先统一栅格。")
+}
+
+cat("\nkNDVI与AR(1)空间网格一致！\n")
+
+
+# ============================================================
+# 7. 根据2009年7月断点划分两个阶段
+# ============================================================
+
+# kNDVI
+k_idx_full <- seq_along(k_dates)
+
+k_idx_1 <- which(
+  k_dates <= BREAKPOINT
+)
+
+k_idx_2 <- which(
+  k_dates > BREAKPOINT
+)
+
+# AR(1)
+ar_idx_full <- seq_along(ar_dates)
+
+ar_idx_1 <- which(
+  ar_dates <= BREAKPOINT
+)
+
+ar_idx_2 <- which(
+  ar_dates > BREAKPOINT
+)
+
+
+cat("\n========== 分期月份数量 ==========\n")
+
+cat("kNDVI Full：", length(k_idx_full), "\n")
+cat("kNDVI Stage I：", length(k_idx_1), "\n")
+cat("kNDVI Stage II：", length(k_idx_2), "\n")
+
+cat("AR1 Full：", length(ar_idx_full), "\n")
+cat("AR1 Stage I：", length(ar_idx_1), "\n")
+cat("AR1 Stage II：", length(ar_idx_2), "\n")
+
+
+# ============================================================
+# 8. 定义逐像元Kendall趋势检验函数
+# ============================================================
+
+calc_tau_p <- function(v) {
+
+  # 去除无效观测
+  x <- as.numeric(v)
+
+  x <- x[
+    is.finite(x)
+  ]
+
+  # 至少需要3个有效观测
+  if (
+    length(x) < 3 ||
+    length(unique(x)) < 2
+  ) {
+    return(
+      c(NA_real_, NA_real_)
+    )
+  }
+
+  # Kendall Mann-Kendall趋势检验
+  result <- tryCatch(
+
+    Kendall::MannKendall(x),
+
+    error = function(e) NULL
+  )
+
+  if (is.null(result)) {
+
+    return(
+      c(NA_real_, NA_real_)
+    )
+  }
+
+  tau <- as.numeric(result$tau)
+
+  p_value <- as.numeric(result$sl)
+
+  if (
+    !is.finite(tau) ||
+    !is.finite(p_value)
+  ) {
+
+    return(
+      c(NA_real_, NA_real_)
+    )
+  }
+
+  return(
+    c(tau, p_value)
+  )
+}
+
+
+# ============================================================
+# 9. 计算Tau并仅保留显著像元
+# ============================================================
+
+calculate_tau_map <- function(
+    x,
+    output_name,
+    label
+) {
+
+  cat("\n====================================\n")
+
+  cat("正在计算：", label, "\n")
+
+  cat("时间序列长度：", nlyr(x), "\n")
+
+  # 同时计算Tau和P值
+  result <- terra::app(
+    x,
+    fun = calc_tau_p,
+    cores = 1
+  )
+
+  names(result) <- c(
+    "tau",
+    "p_value"
+  )
+
+  # 提取Tau
+  tau <- result[["tau"]]
+
+  # 提取P值
+  p_value <- result[["p_value"]]
+
+  # 仅保留P <= 0.05的像元
+  tau_sig <- ifel(
+    !is.na(p_value) &
+      p_value <= P_THRESHOLD,
+    tau,
+    NA_real_
+  )
+
+  names(tau_sig) <- output_name
+
+  # 保存TIF
+  output_file <- file.path(
+    output_dir,
+    paste0(output_name, ".tif")
+  )
+
+  writeRaster(
+    tau_sig,
+    filename = output_file,
+    overwrite = TRUE,
+    datatype = "FLT4S",
+    NAflag = -9999,
+    gdal = c(
+      "COMPRESS=LZW",
+      "TILED=YES"
+    )
+  )
+
+  # 统计显著像元数量
+  significant_count <- global(
+    !is.na(tau_sig),
+    "sum",
+    na.rm = TRUE
+  )[1, 1]
+
+  cat("显著像元数量：", significant_count, "\n")
+
+  cat("结果保存：", output_file, "\n")
+
+  # 释放内存
+  rm(result, tau, p_value, tau_sig)
+
+  gc(verbose = FALSE)
+
+  cat("计算完成：", label, "\n")
+
+  return(invisible(output_file))
+}
+
+
+# ============================================================
+# 10. 计算kNDVI三张Tau图
+# ============================================================
+
+cat("\n\n========== kNDVI趋势分析 ==========\n")
+
+# 全时段
+calculate_tau_map(
+  x = k_stack[[k_idx_full]],
+  output_name = "k_full_Tau",
+  label = "kNDVI Full 2000.02-2023.12"
+)
+
+# 第一阶段
+calculate_tau_map(
+  x = k_stack[[k_idx_1]],
+  output_name = "k_1_Tau",
+  label = "kNDVI Stage I 2000.02-2009.07"
+)
+
+# 第二阶段
+calculate_tau_map(
+  x = k_stack[[k_idx_2]],
+  output_name = "k_2_Tau",
+  label = "kNDVI Stage II 2009.08-2023.12"
+)
+
+
+# ============================================================
+# 11. 计算AR(1)三张Tau图
+# ============================================================
+
+cat("\n\n========== AR(1)趋势分析 ==========\n")
+
+# 全时段
+calculate_tau_map(
+  x = ar_stack[[ar_idx_full]],
+  output_name = "a_full_Tau",
+  label = "AR1 Full 2005.01-2023.12"
+)
+
+# 第一阶段
+calculate_tau_map(
+  x = ar_stack[[ar_idx_1]],
+  output_name = "a_1_Tau",
+  label = "AR1 Stage I 2005.01-2009.07"
+)
+
+# 第二阶段
+calculate_tau_map(
+  x = ar_stack[[ar_idx_2]],
+  output_name = "a_2_Tau",
+  label = "AR1 Stage II 2009.08-2023.12"
+)
+
+
+# ============================================================
+# 12. 检查六张TIF是否全部生成
+# ============================================================
+
+expected_files <- c(
+  "k_full_Tau.tif",
+  "k_1_Tau.tif",
+  "k_2_Tau.tif",
+  "a_full_Tau.tif",
+  "a_1_Tau.tif",
+  "a_2_Tau.tif"
+)
+
+output_files <- file.path(
+  output_dir,
+  expected_files
+)
+
+cat("\n========== 最终输出检查 ==========\n")
+
+for (f in output_files) {
+
+  if (!file.exists(f)) {
+    stop(
+      paste("输出文件缺失：", f)
+    )
+  }
+
+  r <- rast(f)
+
+  cat(
+    basename(f),
+    " | 行列数：",
+    nrow(r), "×", ncol(r),
+    " | 分辨率：",
+    paste(res(r), collapse = " × "),
+    "\n"
+  )
+}
+
+cat("\n====================================\n")
+
+cat("图2六张Tau栅格全部计算完成！\n")
+
+cat("输出目录：", output_dir, "\n")
+
+cat("显著性阈值：P <= 0.05\n")
+
+cat("断点：2009年7月\n")
+
+cat("====================================\n")
+
+
+# ============================================================
+# 13. 释放内存
+# ============================================================
+
+rm(
+  k_stack,
+  ar_stack,
+  k_files,
+  ar_files
+)
+
+gc(verbose = FALSE)
+
+cat("\n全部处理结束！\n")
