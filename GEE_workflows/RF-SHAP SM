@@ -1,1 +1,58 @@
+/***** ===== 0) 必改：你的资产与导出文件夹 ===== *****/
+var AOI_MASK_ASSET = 'users/你的ID/China_Mountains_mask_albers'; // Albers 栅格掩膜，域内>0
+var OUT_FOLDER     = 'TC_10km_SOIL_full';                        // Google Drive 文件夹
 
+/***** ===== 1) 读取掩膜并固定 10 km Albers 投影 ===== *****/
+var aoiMask = ee.Image(AOI_MASK_ASSET);
+var REGION  = aoiMask.geometry();
+var PROJ10K = aoiMask.projection().atScale(10000);  // 用掩膜自带 Albers，定标 10km
+
+// TerraClimate Soil Moisture（单位 mm）
+var tcSoil = ee.ImageCollection('IDAHO_EPSCOR/TERRACLIMATE').select('soil');
+
+/***** ===== 2) 生成月份序列：2000-02 ~ 2023-12 ===== *****/
+function monthSeq(startY, startM, endY, endM){
+  var y = startY, m = startM, arr = [];
+  while (y < endY || (y === endY && m <= endM)) {
+    var mm = ('0' + m).slice(-2);              // 兼容补零
+    arr.push(y + '-' + mm);
+    m++; if (m > 12) { m = 1; y++; }
+  }
+  return arr;
+}
+var MONTHS = monthSeq(2000, 2, 2023, 12);
+
+/***** ===== 3) 单月导出函数 ===== *****/
+function exportSoilOneMonth(ym) {
+  var start = ee.Date(ym + '-01');
+  var imRaw = ee.Image(tcSoil.filterDate(start, start.advance(1, 'month')).first());
+
+  var im = imRaw
+    .clip(REGION)
+    .updateMask(aoiMask.gt(0))
+    .reproject({crs: PROJ10K})   // 10 km Albers
+    .rename('soil');             // 单位：mm
+
+  Export.image.toDrive({
+    image: im.toFloat(),
+    description: 'TC_soil_' + ym.replace('-', '_'),
+    folder: OUT_FOLDER,
+    fileNamePrefix: 'TC_soil_' + ym,
+    region: REGION,
+    // 不显式传 crs，沿用影像已设置的 Albers 投影，避免 CRS 解析报错
+    scale: 10000,
+    maxPixels: 1e13
+  });
+}
+
+/***** ===== 4) 批量创建导出任务 ===== *****/
+MONTHS.forEach(exportSoilOneMonth);
+
+/***** ===== 5) 预览一月检查（可选） =====*****/
+var previewMonth = '2010-08';
+var preview = ee.Image(
+  tcSoil.filterDate(previewMonth + '-01', ee.Date(previewMonth + '-01').advance(1, 'month')).first()
+).clip(REGION).updateMask(aoiMask.gt(0)).reproject({crs: PROJ10K});
+
+Map.centerObject(REGION, 5);
+Map.addLayer(preview, {min: 0, max: 200, palette: ['#fee8c8','#fdbb84','#e34a33']}, 'SOIL '+previewMonth+' (mm)');
